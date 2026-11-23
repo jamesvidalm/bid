@@ -341,7 +341,7 @@ def detectar_columna_pais(gdf):
 
 @st.cache_resource(show_spinner=False, max_entries=4)
 def construir_paises(clave, _capas_sud):
-    """Une los polígonos de Ecuador y Perú (uno por país)."""
+    """Une los polígonos de Ecuador, Perú y Bolivia (uno por país)."""
 
     partes = []
 
@@ -537,7 +537,8 @@ def coincide_codigo(codigo, nombre_capa):
 
 
 def cargar_archivos_por_codigo(tipo, codigo, es_rio=False):
-    # Carga solo el archivo/capa asociado al código de estación seleccionado.
+    # Carga el archivo/capa asociado al código seleccionado, sin excluir países.
+    # Esto permite buscar y cargar también las cuencas y ríos de Bolivia.
     carpeta = CARPETAS[tipo]
     capas = []
     errores_locales = []
@@ -859,16 +860,16 @@ def extension_general(capas):
 
 @st.cache_data(show_spinner=False, max_entries=1)
 def mapa_estatico(clave, _paises, _capas_sub, _capas_rios, _estaciones):
-    """Mapa ejecutivo: cuencas coloreadas de Ecuador/Perú y todas las estaciones."""
+    """Mapa ejecutivo: cuencas coloreadas de Ecuador, Perú y Bolivia, y estaciones."""
     fig, ax = plt.subplots(figsize=(12, 10), facecolor="#F7FAFC")
     ax.set_facecolor("#F2F6F8")
 
-    # Unir únicamente Ecuador y Perú: Bolivia conserva sus límites y puntos,
-    # pero no se dibujan allí cuencas ni ríos en esta etapa.
+    # Unir los territorios de Ecuador, Perú y Bolivia para representar
+    # las cuencas y los ríos de los tres países.
     area_habilitada = None
     if _paises is not None and not _paises.empty:
         paises_habilitados = _paises[
-            _paises["pais"].isin(["Ecuador", "Perú"])
+            _paises["pais"].isin(PAISES_LISTA)
         ]
         if not paises_habilitados.empty:
             try:
@@ -992,7 +993,7 @@ def mapa_estatico(clave, _paises, _capas_sub, _capas_rios, _estaciones):
     ax.set_ylabel("Latitud", fontsize=9, color="#34495E", labelpad=8)
     ax.set_title(
         "MAPA GENERAL DE CUENCAS Y ESTACIONES HIDROLÓGICAS\n"
-        "Ecuador · Perú · Bolivia | Cuencas coloreadas: Ecuador y Perú",
+        "Ecuador · Perú · Bolivia | Cuencas y red hidrográfica de los tres países",
         fontsize=13, fontweight="bold", color="#18324A", pad=16,
     )
 
@@ -1041,12 +1042,12 @@ def mapa_estatico(clave, _paises, _capas_sub, _capas_rios, _estaciones):
 
 st.title(
     "Visor Hidrológico de Cuencas "
-    "Andino-Amazónicas de Ecuador y Perú"
+    "Andino-Amazónicas de Ecuador, Perú y Bolivia"
 )
 
 st.caption(
     "Ecuador · Perú · Bolivia | "
-    "Estaciones, subcuencas y red hidrográfica"
+    "Estaciones, subcuencas y red hidrográfica de Ecuador, Perú y Bolivia"
 )
 
 st.sidebar.title("Opciones")
@@ -1165,17 +1166,6 @@ with col_b:
             key="estacion_vacia",
         )
 
-    elif pais_sel == "Bolivia":
-
-        st.selectbox(
-            "2. Selecciona la estación",
-            [],
-            index=None,
-            placeholder="Disponible en una siguiente etapa",
-            disabled=True,
-            key="estacion_bolivia",
-        )
-
     else:
 
         lista = sorted(
@@ -1199,13 +1189,6 @@ with col_b:
 
 if pais_sel is None:
     st.info("Selecciona un país para ver sus estaciones.")
-
-elif pais_sel == "Bolivia":
-    st.info(
-        "En la siguiente etapa se mostrarán las cuencas delimitadas de "
-        "Bolivia y su red hidrográfica. Esta funcionalidad aún se encuentra "
-        "en desarrollo."
-    )
 
 elif estacion_sel is None:
     st.info("Selecciona una estación para cargar su cuenca.")
@@ -1351,3 +1334,4 @@ if estacion_sel is not None:
 # ============================================================
 
 st.caption("Visor Hidrológico BID | Ecuador · Perú · Bolivia")
+
