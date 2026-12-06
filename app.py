@@ -1470,11 +1470,10 @@ if paises_gdf is None or paises_gdf.empty:
     )
 else:
     mapa_general = mapa_general_satelital(paises_gdf, estaciones)
-    st.html(
+    st.iframe(
         mapa_general.get_root().render(),
+        width="stretch",
         height=650,
-        scrolling=False,
-        unsafe_allow_javascript=True,
     )
 
 with st.expander("Consultar inventario completo de estaciones"):
@@ -1579,11 +1578,10 @@ if estacion_sel is not None:
         mapa_detalle = mapa_cuenca_estacion(
             est, poligono, area_cuenca, capas_rio_sel, ver_satelite=ver_satelite
         )
-        st.html(
+        st.iframe(
             mapa_detalle.get_root().render(),
+            width="stretch",
             height=650,
-            scrolling=False,
-            unsafe_allow_javascript=True,
         )
 
     with ficha_col:
