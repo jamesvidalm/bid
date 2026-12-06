@@ -1419,15 +1419,48 @@ with st.spinner("Leyendo límites nacionales y el inventario de estaciones..."):
 estaciones_por_clave = {e["clave"]: e for e in estaciones}
 conteo = {pais: sum(e["pais"] == pais for e in estaciones) for pais in PAISES_LISTA}
 
-# Indicadores superiores.
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Total de estaciones", len(estaciones))
-m2.metric("Ecuador", conteo["Ecuador"])
-m3.metric("Perú", conteo["Perú"])
-m4.metric("Bolivia", conteo["Bolivia"])
+# Resumen tabular del inventario por país.
+st.markdown("### Resumen de estaciones por país")
+total_estaciones = len(estaciones)
+resumen_paises = pd.DataFrame([
+    {
+        "País": pais,
+        "Estaciones": conteo[pais],
+        "Porcentaje": (
+            f"{100 * conteo[pais] / total_estaciones:.1f}%"
+            if total_estaciones else "0.0%"
+        ),
+        "Color en el mapa": {
+            "Ecuador": "Naranja",
+            "Perú": "Azul",
+            "Bolivia": "Verde",
+        }[pais],
+    }
+    for pais in PAISES_LISTA
+])
+fila_total = pd.DataFrame([{
+    "País": "TOTAL",
+    "Estaciones": total_estaciones,
+    "Porcentaje": "100.0%" if total_estaciones else "0.0%",
+    "Color en el mapa": "—",
+}])
+resumen_paises = pd.concat([resumen_paises, fila_total], ignore_index=True)
+st.dataframe(
+    resumen_paises,
+    use_container_width=True,
+    hide_index=True,
+    column_config={
+        "Estaciones": st.column_config.NumberColumn(format="%d"),
+    },
+)
 
 st.markdown("### 1. Vista general de estaciones")
-st.caption("Mapa satelital con los límites nacionales y los puntos georreferenciados de la tabla entregada. Selecciona un marcador para consultar su nombre, código y coordenadas.")
+st.caption(
+    "Mapa interactivo con fondo Google Satélite, límites nacionales y las "
+    "148 estaciones del inventario. Los puntos se diferencian por país: "
+    "Ecuador (naranja), Perú (azul) y Bolivia (verde). Haz clic en cualquier "
+    "punto para consultar nombre, código y coordenadas; puedes acercar y alejar."
+)
 
 if paises_gdf is None or paises_gdf.empty:
     st.error(
@@ -1455,6 +1488,11 @@ with st.expander("Consultar inventario completo de estaciones"):
 
 st.divider()
 st.markdown("### 2. Selección del país y estación de salida")
+st.caption(
+    "Primero selecciona el país y después la estación. El visor buscará "
+    "solamente los archivos de esa estación en 'subcuencas' y "
+    "'rios_subcuencas'; no carga todas las geometrías al mismo tiempo."
+)
 col_pais, col_est = st.columns([1, 2])
 
 with col_pais:
@@ -1597,6 +1635,6 @@ if estacion_sel is not None:
 
 st.divider()
 st.caption(
-    "Visor Hidrológico BID | Inventario de 148 estaciones | "
+    f"Visor Hidrológico BID | Inventario de {len(estaciones)} estaciones | "
     "Áreas calculadas en proyección equivalente EPSG:6933"
 )
