@@ -21,8 +21,10 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 from matplotlib.lines import Line2D
 
-from shapely.geometry import Point
-from folium.plugins import Fullscreen, MarkerCluster
+from shapely.geometry import Point, box
+from folium.plugins import Fullscreen
+from branca.element import MacroElement
+from jinja2 import Template
 
 warnings.filterwarnings("ignore")
 
@@ -93,6 +95,9 @@ TOL_CERCANA = 0.02
 
 # Si la estación está a más de ~5 km del borde, se avisa.
 TOL_AVISO_KM = 5.0
+
+# Zoom mínimo del mapa general para que aparezcan los puntos de estaciones.
+ZOOM_MIN_ESTACIONES = 7
 
 
 # ============================================================
@@ -853,6 +858,163 @@ def extension_general(capas):
     return xmin, ymin, xmax, ymax
 
 
+
+# ============================================================
+# 5c. RÍO POR UBICACIÓN (respaldo cuando el nombre no coincide)
+# ============================================================
+
+@st.cache_resource(show_spinner=False, max_entries=60)
+def _leer_rios_bbox(ruta, capa, modificacion, bbox_4326):
+    """Lee solo las líneas de un archivo que caen dentro del bbox (WGS84)."""
+
+    if capa is None:
+        info = pyogrio.read_info(ruta)
+    else:
+        info = pyogrio.read_info(ruta, layer=capa)
+
+    crs = info.get("crs")
+
+    if not crs:
+        return None
+
+    caja = gpd.GeoSeries([box(*bbox_4326)], crs="EPSG:4326").to_crs(crs)
+    bbox = tuple(float(v) for v in caja.total_bounds)
+
+    if capa is None:
+        gdf = gpd.read_file(ruta, bbox=bbox, engine="pyogrio")
+    else:
+        gdf = gpd.read_file(ruta, layer=capa, bbox=bbox, engine="pyogrio")
+
+    if gdf.empty:
+        return None
+
+    gdf = gdf[gdf.geometry.notna() & ~gdf.geometry.is_empty]
+
+    if gdf.empty:
+        return None
+
+    if gdf.crs is None:
+        gdf = gdf.set_crs(crs)
+
+    gdf = gdf.to_crs(epsg=4326)
+
+    try:
+        gdf.geometry = gdf.geometry.simplify(0.0001, preserve_topology=True)
+    except Exception:
+        pass
+
+    return gdf[[gdf.geometry.name]].reset_index(drop=True)
+
+
+def rios_por_ubicacion(poligono, est):
+    """Busca los ríos que pasan por la cuenca (o junto a la estación),
+    leyendo solo la zona necesaria de 'rios_subcuencas' y, si no hay,
+    de 'rios'. Devuelve (lista_de_capas, descripcion_del_metodo)."""
+
+    if poligono is not None:
+        xmin, ymin, xmax, ymax = poligono.bounds
+        area = poligono.buffer(0.002)
+    else:
+        m = 0.15
+        xmin, ymin = est["lon"] - m, est["lat"] - m
+        xmax, ymax = est["lon"] + m, est["lat"] + m
+        area = None
+
+    bbox = tuple(round(float(v), 5) for v in (xmin, ymin, xmax, ymax))
+
+    for tipo, etiqueta in (
+        ("rios_subcuencas", "Por ubicación (carpeta rios_subcuencas)"),
+        ("rios", "Por ubicación (carpeta rios, recortado a la cuenca)"),
+    ):
+        encontrados = []
+
+        for archivo in buscar_archivos(CARPETAS[tipo]):
+
+            try:
+                nombre_base = (
+                    archivo.relative_to(CARPETAS[tipo])
+                    .with_suffix("").as_posix()
+                )
+
+                if archivo.suffix.lower() == ".gpkg":
+                    capas_int = [
+                        str(f[0]) for f in pyogrio.list_layers(str(archivo))
+                        if f[0] is not None and str(f[1]).lower() != "none"
+                    ]
+                else:
+                    capas_int = [None]
+
+                for capa in capas_int:
+
+                    gdf = _leer_rios_bbox(
+                        str(archivo), capa, archivo.stat().st_mtime, bbox
+                    )
+
+                    if gdf is None:
+                        continue
+
+                    if area is not None:
+                        gdf = gdf[gdf.geometry.intersects(area)].copy()
+
+                        if gdf.empty:
+                            continue
+
+                        gdf.geometry = gdf.geometry.intersection(area)
+                        gdf = gdf[~gdf.geometry.is_empty]
+
+                    if gdf.empty:
+                        continue
+
+                    nombre = nombre_base if capa is None else f"{nombre_base} - {capa}"
+                    encontrados.append((nombre, gdf.reset_index(drop=True)))
+
+            except Exception:
+                continue
+
+        if encontrados:
+            return encontrados, etiqueta
+
+    return [], "Sin río encontrado"
+
+
+class ZoomToggle(MacroElement):
+    """Muestra una capa solo cuando el zoom del mapa alcanza un mínimo.
+    Con zoom menor se ve únicamente el fondo (satélite) y un aviso."""
+
+    _template = Template("""
+        {% macro script(this, kwargs) %}
+        (function() {
+            var mapa = {{ this._parent.get_name() }};
+            var capa = {{ this.capa.get_name() }};
+            var zmin = {{ this.zmin }};
+            var aviso = L.control({position: 'bottomleft'});
+            aviso.onAdd = function() {
+                var d = L.DomUtil.create('div');
+                d.style.cssText = 'background:rgba(255,255,255,.92);padding:6px 10px;' +
+                    'border-radius:6px;font:12px Arial;color:#243746;' +
+                    'box-shadow:0 1px 4px rgba(0,0,0,.3)';
+                d.innerHTML = 'Acércate para ver las estaciones';
+                return d;
+            };
+            function actualizar() {
+                var visible = mapa.getZoom() >= zmin;
+                if (visible && !mapa.hasLayer(capa)) { mapa.addLayer(capa); }
+                if (!visible && mapa.hasLayer(capa)) { mapa.removeLayer(capa); }
+                if (visible) { aviso.remove(); } else { aviso.addTo(mapa); }
+            }
+            mapa.on('zoomend', actualizar);
+            actualizar();
+        })();
+        {% endmacro %}
+    """)
+
+    def __init__(self, capa, zmin):
+        super().__init__()
+        self._name = "ZoomToggle"
+        self.capa = capa
+        self.zmin = zmin
+
+
 # ============================================================
 # 6. MAPA GENERAL ESTÁTICO (IMAGEN)
 # ============================================================
@@ -1262,10 +1424,9 @@ def mapa_general_satelital(paises_gdf, estaciones):
                 tooltip=f"Límite nacional: {pais}",
             ).add_to(mapa)
 
-    grupo = MarkerCluster(
-        name="Estaciones hidrológicas",
-        options={"showCoverageOnHover": False, "spiderfyOnMaxZoom": True},
-    ).add_to(mapa)
+    # Sin agrupación (clusters): los puntos aparecen al acercar el mapa.
+    grupo = folium.FeatureGroup(name="Estaciones hidrológicas", show=True)
+    grupo.add_to(mapa)
 
     for est in estaciones:
         color = COLORES_PAIS.get(est["pais"], "#FFFFFF")
@@ -1292,6 +1453,7 @@ def mapa_general_satelital(paises_gdf, estaciones):
 
     Fullscreen(position="topleft").add_to(mapa)
     folium.LayerControl(collapsed=True).add_to(mapa)
+    ZoomToggle(grupo, ZOOM_MIN_ESTACIONES).add_to(mapa)
 
     if paises_gdf is not None and not paises_gdf.empty:
         xmin, ymin, xmax, ymax = paises_gdf.total_bounds
@@ -1347,12 +1509,22 @@ def mapa_cuenca_estacion(est, poligono, area_km2, capas_rio_sel, ver_satelite=Tr
     rios_group = folium.FeatureGroup(name="Río asociado", show=True)
     for nombre_rio, gdf_rio in capas_rio_sel:
         try:
+            geojson_rio = gdf_rio[[gdf_rio.geometry.name]].to_json(drop_id=True)
+            # Contorno blanco para que el río resalte sobre el satélite.
             folium.GeoJson(
-                gdf_rio[[gdf_rio.geometry.name]].to_json(drop_id=True),
+                geojson_rio,
+                style_function=lambda feature: {
+                    "color": "#FFFFFF",
+                    "weight": 6,
+                    "opacity": 0.9,
+                },
+            ).add_to(rios_group)
+            folium.GeoJson(
+                geojson_rio,
                 name=nombre_corto(nombre_rio),
                 style_function=lambda feature: {
                     "color": "#00D5FF",
-                    "weight": 3.2,
+                    "weight": 3.4,
                     "opacity": 1,
                 },
                 tooltip=f"Río asociado: {nombre_corto(nombre_rio)}",
@@ -1379,8 +1551,13 @@ def mapa_cuenca_estacion(est, poligono, area_km2, capas_rio_sel, ver_satelite=Tr
         bx1, by1, bx2, by2 = poligono.bounds
         mapa.fit_bounds([[by1, bx1], [by2, bx2]], padding=(35, 35))
     else:
-        mapa.location = [est["lat"], est["lon"]]
-        mapa.zoom_start = 10
+        ext_rio = extension_general(capas_rio_sel) if capas_rio_sel else None
+        if ext_rio is not None:
+            rx1, ry1, rx2, ry2 = ext_rio
+            mapa.fit_bounds([[ry1, rx1], [ry2, rx2]], padding=(35, 35))
+        else:
+            mapa.location = [est["lat"], est["lon"]]
+            mapa.zoom_start = 10
 
     Fullscreen(position="topleft").add_to(mapa)
     folium.LayerControl(collapsed=True).add_to(mapa)
@@ -1455,10 +1632,10 @@ st.dataframe(
 
 st.markdown("### 1. Vista general de estaciones")
 st.caption(
-    "Mapa interactivo con fondo Google Satélite, límites nacionales y las "
-    "148 estaciones del inventario. Los puntos se diferencian por país: "
-    "Ecuador (naranja), Perú (azul) y Bolivia (verde). Haz clic en cualquier "
-    "punto para consultar nombre, código y coordenadas; puedes acercar y alejar."
+    "Mapa interactivo con fondo Google Satélite y límites nacionales. "
+    "Acércate con el zoom para que aparezcan las estaciones del inventario, "
+    "diferenciadas por país: Ecuador (naranja), Perú (azul) y Bolivia (verde). "
+    "Haz clic en un punto para consultar nombre, código y coordenadas."
 )
 
 if paises_gdf is None or paises_gdf.empty:
@@ -1561,6 +1738,13 @@ if estacion_sel is not None:
     poligono = obtener_poligono(cuenca, capas_subcuenca_sel)
     area_cuenca = calcular_area_km2(poligono) if poligono is not None else None
 
+    # Río: primero por código en el nombre del archivo; si no aparece,
+    # se busca por ubicación dentro de la cuenca.
+    metodo_rio = "Por código en el nombre del archivo"
+    if not capas_rio_sel:
+        with st.spinner("Buscando el río dentro de la cuenca..."):
+            capas_rio_sel, metodo_rio = rios_por_ubicacion(poligono, est)
+
     # Si no existe una capa específica de ríos, se informa claramente;
     # no se asigna un río de otra cuenca.
     st.divider()
@@ -1609,10 +1793,11 @@ if estacion_sel is not None:
             st.write("**Río(s) asociado(s):**")
             for nombre_rio, _ in capas_rio_sel:
                 st.write(f"• {nombre_corto(nombre_rio)}")
+            st.caption(f"Método de asociación del río: {metodo_rio}")
         else:
             st.warning(
                 f"No se encontró un río asociado al código {est['codigo']} "
-                "en 'rios_subcuencas'."
+                "ni dentro de la cuenca (carpetas 'rios_subcuencas' y 'rios')."
             )
 
     with st.expander("Ver atributos de la capa de subcuenca"):
