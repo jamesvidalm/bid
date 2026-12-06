@@ -45,8 +45,6 @@ ROOT = Path(__file__).resolve().parent
 
 CARPETAS = {
     "puntos": ROOT / "puntos",
-    "rios": ROOT / "rios",
-    "rios_subcuencas": ROOT / "rios_subcuencas",
     "subcuencas": ROOT / "subcuencas",
     "sudamerica": ROOT / "sudamerica",
 }
@@ -73,7 +71,6 @@ COLORES_CUENCAS = [
 
 COLOR_CUENCA_ACTIVA = "#FFC400"
 COLOR_BORDE_ACTIVO = "#FFFFFF"
-COLOR_RIO_ACTIVO = "#00BFFF"
 COLOR_ESTACION_ACTIVA = "#FFD000"
 
 CANDIDATOS_NOMBRE = [
@@ -205,15 +202,14 @@ def listar_capas_gpkg(ruta, modificacion):
 
 
 def leer_archivo(ruta, capa, tipo, col_codigo=None):
-    """Lee un archivo sin duplicarlo en memoria. Ríos y subcuencas solo
-    necesitan la geometría (y, si hace falta, la columna del código)."""
+    """Lee únicamente los archivos geográficos solicitados por el dashboard."""
 
     kwargs = {"engine": "pyogrio"}
 
     if capa is not None:
         kwargs["layer"] = capa
 
-    if tipo in ("rios", "rios_subcuencas", "subcuencas"):
+    if tipo == "subcuencas":
         kwargs["columns"] = [col_codigo] if col_codigo else []
 
     return gpd.read_file(ruta, **kwargs)
@@ -253,8 +249,6 @@ def preparar_archivo(ruta, capa, modificacion, tipo, col_codigo=None, clave=None
 
     tolerancias = {
         "puntos": 0,
-        "rios": 0.0003,
-        "rios_subcuencas": 0.0002,
         "subcuencas": 0.0006,
         "sudamerica": 0.001,
     }
@@ -273,7 +267,7 @@ def preparar_archivo(ruta, capa, modificacion, tipo, col_codigo=None, clave=None
             pass
 
     # Menos decimales en las coordenadas: archivos y mapas mucho más livianos.
-    if tipo in ("rios", "rios_subcuencas", "subcuencas"):
+    if tipo == "subcuencas":
         try:
             gdf.geometry = gdf.geometry.set_precision(0.00001)
             gdf = gdf[~gdf.geometry.is_empty]
@@ -282,8 +276,7 @@ def preparar_archivo(ruta, capa, modificacion, tipo, col_codigo=None, clave=None
 
     geom_col = gdf.geometry.name
 
-    # Puntos y Sudamérica conservan atributos (código, nombre, país).
-    # Ríos y subcuencas solo geometría.
+    # Puntos y Sudamérica conservan atributos; la cuenca solo necesita geometría.
     if tipo in ("puntos", "sudamerica"):
         gdf = gdf.copy()
     else:
@@ -676,8 +669,8 @@ def candidatos_por_codigo(tipo, codigo):
     return tuple(candidatos)
 
 
-def cargar_archivos_por_codigo(tipo, codigo, es_rio=False):
-    """Carga solamente la cuenca o red de ríos del código seleccionado."""
+def cargar_archivos_por_codigo(tipo, codigo):
+    """Carga únicamente la cuenca del código seleccionado."""
     capas = []
     errores_locales = []
 
@@ -907,118 +900,16 @@ def calcular_area_km2(poligono):
 
 
 # ============================================================
-# 5b. RÍO QUE CORRESPONDE A LA CUENCA (carpeta rios_subcuencas)
-# ============================================================
-
-def base_nombre_rio(nombre_capa):
-    """'ALT_001_RIO' -> 'ALT_001' (quita el sufijo _RIO / _RIOS)."""
-
-    n = nombre_corto(nombre_capa)
-
-    return re.sub(r"[\s_\-\.]*RIOS?$", "", n, flags=re.IGNORECASE)
-
-
-def buscar_rio_de_cuenca(cuenca, est, capas_rios_sub):
-    """Devuelve la lista de (nombre_capa, gdf) de la carpeta
-    rios_subcuencas que corresponde a la cuenca (o a la estación)."""
-
-    referencias = []
-
-    if cuenca is not None:
-        referencias.append(nombre_corto(cuenca[0]))
-
-    referencias.append(est["codigo"])
-
-    for ref in referencias:
-
-        encontrados = [
-            (nombre, gdf)
-            for nombre, gdf in capas_rios_sub
-            if coincide_codigo(ref, base_nombre_rio(nombre))
-        ]
-
-        if encontrados:
-            return encontrados, ref
-
-    return [], None
-
-
-def rios_generales_recortados(poligono, capas_rios):
-    """Respaldo: ríos de la carpeta 'rios' recortados a la cuenca."""
-
-    resultado = []
-
-    if poligono is None:
-        return resultado
-
-    for nombre, gdf in capas_rios:
-
-        try:
-
-            posiciones = gdf.sindex.query(
-                poligono,
-                predicate="intersects"
-            )
-
-            if len(posiciones) == 0:
-                continue
-
-            sel = gdf.iloc[posiciones].copy()
-
-            sel.geometry = sel.geometry.intersection(poligono)
-
-            sel = sel[~sel.geometry.is_empty]
-
-            if sel.empty:
-                continue
-
-            resultado.append(
-                sel[[sel.geometry.name]].to_json(drop_id=True)
-            )
-
-        except Exception:
-            continue
-
-    return resultado
-
-
-def extension_general(capas):
-
-    limites = []
-
-    for _, gdf in capas:
-
-        if not gdf.empty:
-
-            try:
-                limites.append(gdf.total_bounds)
-            except Exception:
-                pass
-
-    if not limites:
-        return None
-
-    xmin = min(b[0] for b in limites)
-    ymin = min(b[1] for b in limites)
-    xmax = max(b[2] for b in limites)
-    ymax = max(b[3] for b in limites)
-
-    return xmin, ymin, xmax, ymax
-
-
-
-# ============================================================
 # 6. MAPA GENERAL ESTÁTICO (IMAGEN)
 # ============================================================
 
 @st.cache_data(show_spinner=False, max_entries=1)
-def mapa_estatico(clave, _paises, _capas_sub, _capas_rios, _estaciones):
+def mapa_estatico(clave, _paises, _capas_sub, _estaciones):
     """Mapa ejecutivo: cuencas coloreadas de Ecuador, Perú y Bolivia, y estaciones."""
     fig, ax = plt.subplots(figsize=(12, 10), facecolor="#F7FAFC")
     ax.set_facecolor("#F2F6F8")
 
-    # Unir los territorios de Ecuador, Perú y Bolivia para representar
-    # las cuencas y los ríos de los tres países.
+    # Unir los territorios de Ecuador, Perú y Bolivia para representar las cuencas.
     area_habilitada = None
     if _paises is not None and not _paises.empty:
         paises_habilitados = _paises[
@@ -1065,32 +956,6 @@ def mapa_estatico(clave, _paises, _capas_sub, _capas_rios, _estaciones):
                         indice_color += 1
                     except Exception:
                         continue
-            except Exception:
-                continue
-
-    # Ríos solo en Ecuador y Perú.
-    if area_habilitada is not None:
-        for _, gdf in _capas_rios:
-            if gdf is None or gdf.empty:
-                continue
-            try:
-                capa = gdf
-                if capa.crs is None:
-                    capa = capa.set_crs("EPSG:4326")
-                elif capa.crs.to_string() != "EPSG:4326":
-                    capa = capa.to_crs("EPSG:4326")
-                geometrias = capa.geometry[
-                    capa.geometry.notna() & ~capa.geometry.is_empty
-                ]
-                recortadas = geometrias.intersection(area_habilitada)
-                recortadas = recortadas[
-                    recortadas.notna() & ~recortadas.is_empty
-                ]
-                if not recortadas.empty:
-                    gpd.GeoSeries(recortadas, crs="EPSG:4326").plot(
-                        ax=ax, color="#168AAD", linewidth=0.38,
-                        alpha=0.78, zorder=3,
-                    )
             except Exception:
                 continue
 
@@ -1146,13 +1011,12 @@ def mapa_estatico(clave, _paises, _capas_sub, _capas_rios, _estaciones):
     ax.set_ylabel("Latitud", fontsize=9, color="#34495E", labelpad=8)
     ax.set_title(
         "MAPA GENERAL DE CUENCAS Y ESTACIONES HIDROLÓGICAS\n"
-        "Ecuador · Perú · Bolivia | Cuencas y red hidrográfica de los tres países",
+        "Ecuador · Perú · Bolivia | Cuencas hidrográficas y estaciones",
         fontsize=13, fontweight="bold", color="#18324A", pad=16,
     )
 
     leyenda = [
         Patch(facecolor="#DCEAF3", edgecolor="#536575", label="Cuencas (color individual)"),
-        Line2D([0], [0], color="#168AAD", linewidth=1.5, label="Red hidrográfica"),
         Patch(facecolor="none", edgecolor=COLORES_PAIS["Ecuador"], linewidth=1.8, label="Límite Ecuador"),
         Patch(facecolor="none", edgecolor=COLORES_PAIS["Perú"], linewidth=1.8, label="Límite Perú"),
         Patch(facecolor="none", edgecolor=COLORES_PAIS["Bolivia"], linewidth=1.8, label="Límite Bolivia"),
@@ -1459,8 +1323,8 @@ def mapa_general_html(clave_mapa, _paises_gdf, estaciones_tupla):
     mapa = mapa_general_satelital(_paises_gdf, [dict(items) for items in estaciones_tupla])
     return mapa.get_root().render()
 
-def mapa_cuenca_estacion(est, poligono, area_km2, capas_rio_sel, ver_satelite=True):
-    """Mapa de detalle: cuenca, río y punto exacto de la estación seleccionada."""
+def mapa_cuenca_estacion(est, poligono, area_km2, ver_satelite=True):
+    """Mapa de detalle: únicamente la cuenca seleccionada y el punto de salida."""
     mapa = folium.Map(
         location=[est["lat"], est["lon"]],
         zoom_start=9,
@@ -1504,26 +1368,6 @@ def mapa_cuenca_estacion(est, poligono, area_km2, capas_rio_sel, ver_satelite=Tr
             ),
         ).add_to(mapa)
 
-    rios_group = folium.FeatureGroup(name="Río asociado", show=True)
-    for nombre_rio, gdf_rio in capas_rio_sel:
-        try:
-            geojson_rio = gdf_rio[[gdf_rio.geometry.name]].to_json(drop_id=True)
-            # Una sola capa GeoJSON por río para reducir a la mitad la
-            # serialización y el tamaño del mapa en el navegador.
-            folium.GeoJson(
-                geojson_rio,
-                name=nombre_corto(nombre_rio),
-                style_function=lambda feature: {
-                    "color": "#00D5FF",
-                    "weight": 3.0,
-                    "opacity": 1,
-                },
-                tooltip=f"Río asociado: {nombre_corto(nombre_rio)}",
-            ).add_to(rios_group)
-        except Exception:
-            continue
-    rios_group.add_to(mapa)
-
     # Punto de salida / estación: coordenadas exactas de la tabla proporcionada.
     folium.Marker(
         location=[est["lat"], est["lon"]],
@@ -1542,13 +1386,8 @@ def mapa_cuenca_estacion(est, poligono, area_km2, capas_rio_sel, ver_satelite=Tr
         bx1, by1, bx2, by2 = poligono.bounds
         mapa.fit_bounds([[by1, bx1], [by2, bx2]], padding=(35, 35))
     else:
-        ext_rio = extension_general(capas_rio_sel) if capas_rio_sel else None
-        if ext_rio is not None:
-            rx1, ry1, rx2, ry2 = ext_rio
-            mapa.fit_bounds([[ry1, rx1], [ry2, rx2]], padding=(35, 35))
-        else:
-            mapa.location = [est["lat"], est["lon"]]
-            mapa.zoom_start = 10
+        mapa.location = [est["lat"], est["lon"]]
+        mapa.zoom_start = 10
 
     Fullscreen(position="topleft").add_to(mapa)
     folium.LayerControl(collapsed=True).add_to(mapa)
@@ -1572,7 +1411,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.markdown('<p class="main-title">Visor Hidrológico de Cuencas Andino-Amazónicas</p>', unsafe_allow_html=True)
-st.markdown('<p class="subtle">Ecuador · Perú · Bolivia | Estaciones, subcuencas y red hidrográfica</p>', unsafe_allow_html=True)
+st.markdown('<p class="subtle">Ecuador · Perú · Bolivia | Estaciones y cuencas hidrográficas</p>', unsafe_allow_html=True)
 
 ver_satelite = st.sidebar.checkbox("Usar Google Satélite en mapa de detalle", value=True)
 
@@ -1665,9 +1504,8 @@ with st.expander("Consultar inventario completo de estaciones"):
 st.divider()
 st.markdown("### 2. Selección del país y estación de salida")
 st.caption(
-    "Primero selecciona el país y después la estación. El visor buscará "
-    "solamente el shape de la cuenca y el shape de ríos del código elegido. "
-    "No carga las demás cuencas ni redes hidrográficas."
+    "Primero selecciona el país y después la estación. El visor buscará y cargará únicamente el shape de la cuenca correspondiente al código elegido. "
+    "No carga ríos ni las demás cuencas."
 )
 col_pais, col_est = st.columns([1, 2])
 
@@ -1712,49 +1550,43 @@ with col_est:
 if pais_sel is None:
     st.info("Selecciona Ecuador, Perú o Bolivia para habilitar las estaciones.")
 elif estacion_sel is None:
-    st.info("Selecciona una estación. El código de la tabla se utiliza para localizar automáticamente su cuenca y su río asociado.")
+    st.info("Selecciona una estación. El código de la tabla se utiliza para localizar únicamente su cuenca asociada.")
 
-# Carga bajo demanda: solo se leen las capas correspondientes al código elegido.
+# Carga bajo demanda: se lee exclusivamente el shape de la cuenca seleccionada.
+# No se consulta, abre, procesa ni dibuja ningún archivo de ríos.
 if estacion_sel is not None:
     est = estaciones_por_clave[estacion_sel]
 
     t0 = time.perf_counter()
-    with st.spinner(f"Cargando únicamente la cuenca y los ríos del código {est['codigo']}..."):
+    with st.spinner(f"Cargando únicamente la cuenca del código {est['codigo']}..."):
         capas_subcuenca_sel, errores_sub = cargar_archivos_por_codigo(
-            "subcuencas", est["codigo"], es_rio=False
-        )
-        capas_rio_sel, errores_rio = cargar_archivos_por_codigo(
-            "rios_subcuencas", est["codigo"], es_rio=True
+            "subcuencas", est["codigo"]
         )
     t_carga = time.perf_counter() - t0
 
-    # El código de la tabla es la llave: la misma estación, subcuenca y río
-    # comparten código. No se usan búsquedas por cercanía.
     t1 = time.perf_counter()
     metodo_cuenca = "Por código de la tabla"
-    metodo_rio = "Por código de la tabla"
-    rio_descartado = False
     cuenca = (capas_subcuenca_sel[0][0], None) if capas_subcuenca_sel else None
     poligono, n_poligonos = poligono_de_codigo(capas_subcuenca_sel)
     area_cuenca = calcular_area_km2(poligono) if poligono is not None else None
     t_cuenca = time.perf_counter() - t1
 
-    # Si no existe una capa específica de ríos, se informa claramente;
-    # no se asigna un río de otra cuenca.
     st.divider()
     st.markdown(f"### 3. Resultado para {est['nombre']}")
 
-    k1, k2, k3, k4 = st.columns(4)
+    k1, k2, k3 = st.columns(3)
     k1.metric("País", pais_sel)
     k2.metric("Código de estación", est["codigo"])
-    k3.metric("Área de cuenca", f"{area_cuenca:,.2f} km²" if area_cuenca is not None else "No disponible")
-    k4.metric("Ríos asociados", len(capas_rio_sel))
+    k3.metric(
+        "Área de cuenca",
+        f"{area_cuenca:,.2f} km²" if area_cuenca is not None else "No disponible",
+    )
 
     mapa_col, ficha_col = st.columns([2.15, 1])
     with mapa_col:
-        st.markdown("#### Mapa de cuenca, río y punto de salida")
+        st.markdown("#### Mapa de cuenca y punto de salida")
         mapa_detalle = mapa_cuenca_estacion(
-            est, poligono, area_cuenca, capas_rio_sel, ver_satelite=ver_satelite
+            est, poligono, area_cuenca, ver_satelite=ver_satelite
         )
         st.iframe(
             mapa_detalle.get_root().render(),
@@ -1775,7 +1607,9 @@ if estacion_sel is not None:
             st.success(f"Subcuenca encontrada: {nombre_corto(cuenca[0])}")
             st.caption(f"Método de asociación: {metodo_cuenca}")
             if n_poligonos > 1:
-                st.caption(f"Se unieron {n_poligonos} polígonos de la capa para mostrar la cuenca completa.")
+                st.caption(
+                    f"Se unieron {n_poligonos} polígonos de la capa para mostrar la cuenca completa."
+                )
             if area_cuenca is not None:
                 st.metric("Superficie delimitada", f"{area_cuenca:,.2f} km²")
         else:
@@ -1785,26 +1619,12 @@ if estacion_sel is not None:
                 "de la capa GPKG incluya ese código."
             )
 
-        if capas_rio_sel:
-            st.write("**Río(s) asociado(s):**")
-            for nombre_rio, _ in capas_rio_sel:
-                st.write(f"• {nombre_corto(nombre_rio)}")
-            st.caption(f"Método de asociación del río: {metodo_rio}")
-            if rio_descartado:
-                st.caption(
-                    "El archivo de río con este código no pasa por la cuenca "
-                    "seleccionada, por eso se usó la búsqueda por ubicación."
-                )
-        else:
-            st.warning(
-                f"No se encontró un río asociado al código {est['codigo']} "
-                "en la carpeta 'rios_subcuencas'. Revisa que el archivo o la capa lleve ese código."
-            )
-
     with st.expander("Ver atributos de la capa de subcuenca"):
         if cuenca is not None:
             nombre_capa, indice = cuenca
-            gdf_capa = next((g for n, g in capas_subcuenca_sel if n == nombre_capa), None)
+            gdf_capa = next(
+                (g for n, g in capas_subcuenca_sel if n == nombre_capa), None
+            )
             if gdf_capa is not None:
                 if indice is not None and indice in gdf_capa.index:
                     attrs = gdf_capa.loc[[indice]].drop(
@@ -1821,58 +1641,36 @@ if estacion_sel is not None:
         else:
             st.info("No hay atributos porque no se encontró la geometría.")
 
-    with st.expander("Diagnóstico de cuenca y río"):
+    with st.expander("Diagnóstico de cuenca"):
         filas = []
-        for rol, capas_diag in (
-            ("Subcuenca", capas_subcuenca_sel), ("Río", capas_rio_sel),
-        ):
-            if not capas_diag:
-                filas.append({
-                    "Elemento": rol, "Archivo / capa": "no encontrado",
-                    "Elementos": 0, "Extensión (lon/lat mín → máx)": "-",
-                })
-            for nombre_d, gdf_d in capas_diag:
-                tb = gdf_d.total_bounds
-                filas.append({
-                    "Elemento": rol,
-                    "Archivo / capa": nombre_d,
-                    "Elementos": len(gdf_d),
-                    "Extensión (lon/lat mín → máx)":
-                        f"{tb[0]:.3f}, {tb[1]:.3f} → {tb[2]:.3f}, {tb[3]:.3f}",
-                })
+        if not capas_subcuenca_sel:
+            filas.append({
+                "Elemento": "Cuenca", "Archivo / capa": "no encontrado",
+                "Elementos": 0, "Extensión (lon/lat mín → máx)": "-",
+            })
+        for nombre_d, gdf_d in capas_subcuenca_sel:
+            tb = gdf_d.total_bounds
+            filas.append({
+                "Elemento": "Cuenca",
+                "Archivo / capa": nombre_d,
+                "Elementos": len(gdf_d),
+                "Extensión (lon/lat mín → máx)":
+                    f"{tb[0]:.3f}, {tb[1]:.3f} → {tb[2]:.3f}, {tb[3]:.3f}",
+            })
         st.dataframe(pd.DataFrame(filas).astype(str), width="stretch", hide_index=True)
-        for tipo_d in ("subcuencas", "rios_subcuencas"):
-            archivos_d = buscar_archivos(CARPETAS[tipo_d])
-            st.caption(
-                f"Carpeta '{tipo_d}': {len(archivos_d)} archivos disponibles. "
-                "Solo se abre el archivo/capa del código seleccionado."
-            )
+        archivos_d = buscar_archivos(CARPETAS["subcuencas"])
+        st.caption(
+            f"Carpeta 'subcuencas': {len(archivos_d)} archivos disponibles. "
+            "Solo se abre el archivo/capa del código seleccionado."
+        )
         st.caption(
             f"Código usado: {est['codigo']} | "
             f"Tiempos: lectura {t_carga:.1f} s · cuenca y área {t_cuenca:.1f} s"
         )
 
-        # Aviso (no cambia nada): el río del código debería tocar la cuenca.
-        if poligono is not None and capas_rio_sel:
-            try:
-                area_aviso = poligono.buffer(0.05)
-                toca = any(
-                    len(g.sindex.query(area_aviso, predicate="intersects")) > 0
-                    for _, g in capas_rio_sel
-                )
-                if not toca:
-                    st.warning(
-                        "El archivo de río con este código no toca la cuenca con "
-                        "el mismo código. Revisa los datos de origen (nombre del "
-                        "archivo o ubicación)."
-                    )
-            except Exception:
-                pass
-
-    errores = errores_sub + errores_rio
-    if errores:
-        with st.expander(f"Advertencias de lectura ({len(errores)})"):
-            st.code("\n".join(errores[:40]))
+    if errores_sub:
+        with st.expander(f"Advertencias de lectura ({len(errores_sub)})"):
+            st.code("\n".join(errores_sub[:40]))
 
 st.divider()
 st.caption(
