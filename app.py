@@ -746,6 +746,21 @@ def obtener_poligono(seleccion, capas_subcuencas):
     return None
 
 
+def unir_poligonos(gdf):
+    """Une todos los polígonos de una capa en una sola geometría
+    (la cuenca completa cuando el archivo viene partido en varios)."""
+
+    try:
+        geoms = gdf.geometry.buffer(0)
+    except Exception:
+        geoms = gdf.geometry
+
+    try:
+        return geoms.union_all()
+    except AttributeError:
+        return geoms.unary_union
+
+
 def calcular_area_km2(poligono):
 
     try:
@@ -936,7 +951,7 @@ def solo_lineas(geom):
     return GeometryCollection()
 
 
-def recortar_rios_a_cuenca(capas, poligono):
+def recortar_rios_a_cuenca(capas, poligono, margen=0.02):
     """Conserva solo la parte de cada río que cae dentro de la cuenca
     seleccionada. Los ríos que no tocan la cuenca se descartan."""
 
@@ -944,7 +959,7 @@ def recortar_rios_a_cuenca(capas, poligono):
         return capas
 
     try:
-        area = poligono.buffer(0.003)
+        area = poligono.buffer(margen)
     except Exception:
         return capas
 
@@ -1612,6 +1627,10 @@ st.markdown('<p class="main-title">Visor Hidrológico de Cuencas Andino-Amazóni
 st.markdown('<p class="subtle">Ecuador · Perú · Bolivia | Estaciones, subcuencas y red hidrográfica</p>', unsafe_allow_html=True)
 
 ver_satelite = st.sidebar.checkbox("Usar Google Satélite en mapa de detalle", value=True)
+recortar_rio = st.sidebar.checkbox(
+    "Recortar el río a la cuenca", value=True,
+    help="Desmárcalo para ver el río completo tal como está en el archivo.",
+)
 
 # Límites nacionales desde la carpeta sudamerica.
 with st.spinner("Leyendo límites nacionales y el inventario de estaciones..."):
@@ -1765,18 +1784,40 @@ if estacion_sel is not None:
         else (None, "Sin cuenca asociada", None)
     )
     poligono = obtener_poligono(cuenca, capas_subcuenca_sel)
+
+    # Si la capa asociada por código viene partida en varios polígonos,
+    # se unen todos para mostrar la cuenca completa (no solo un pedazo).
+    n_poligonos = 1
+    if cuenca is not None and metodo_cuenca == "Por código de estación":
+        gdf_capa_cuenca = next(
+            (g for n, g in capas_subcuenca_sel if n == cuenca[0]), None
+        )
+        if gdf_capa_cuenca is not None and len(gdf_capa_cuenca) > 1:
+            try:
+                poligono = unir_poligonos(gdf_capa_cuenca)
+                n_poligonos = len(gdf_capa_cuenca)
+            except Exception:
+                pass
+
     area_cuenca = calcular_area_km2(poligono) if poligono is not None else None
 
-    # Río: primero por código en el nombre del archivo, pero SOLO se acepta
-    # si realmente pasa por la cuenca (y se recorta a ella). Si el archivo
-    # con ese código queda en otro lugar, se descarta y se busca por ubicación.
+    # Río: primero por código en el nombre del archivo, pero solo se acepta
+    # si realmente pasa por la cuenca. Si el archivo con ese código queda en
+    # otro lugar, se descarta y se busca por ubicación.
+    rios_archivo = list(capas_rio_sel)
     rio_descartado = False
-    metodo_rio = "Por código del archivo, recortado a la cuenca"
+    metodo_rio = "Por código del archivo"
 
     if capas_rio_sel and poligono is not None:
         capas_recortadas = recortar_rios_a_cuenca(capas_rio_sel, poligono)
-        rio_descartado = not capas_recortadas
-        capas_rio_sel = capas_recortadas
+        if not capas_recortadas:
+            rio_descartado = True
+            capas_rio_sel = []
+        elif recortar_rio:
+            capas_rio_sel = capas_recortadas
+            metodo_rio = "Por código del archivo, recortado a la cuenca"
+        else:
+            metodo_rio = "Por código del archivo, completo (sin recortar)"
 
     if not capas_rio_sel:
         with st.spinner("Buscando el río dentro de la cuenca..."):
@@ -1817,6 +1858,8 @@ if estacion_sel is not None:
         if cuenca is not None and poligono is not None:
             st.success(f"Subcuenca encontrada: {nombre_corto(cuenca[0])}")
             st.caption(f"Método de asociación: {metodo_cuenca}")
+            if n_poligonos > 1:
+                st.caption(f"Se unieron {n_poligonos} polígonos de la capa para mostrar la cuenca completa.")
             if area_cuenca is not None:
                 st.metric("Superficie delimitada", f"{area_cuenca:,.2f} km²")
         else:
@@ -1861,6 +1904,64 @@ if estacion_sel is not None:
                     st.dataframe(attrs, width="stretch", hide_index=True)
         else:
             st.info("No hay atributos porque no se encontró la geometría.")
+
+    with st.expander("Diagnóstico de cuenca y río"):
+        filas = []
+        if poligono is not None:
+            bx = poligono.bounds
+            filas.append({
+                "Elemento": "Cuenca",
+                "Archivo": nombre_corto(cuenca[0]) if cuenca else "-",
+                "Polígonos / tramos": n_poligonos,
+                "Tramos dentro de la cuenca": "-",
+                "Extensión (lon/lat mín → máx)":
+                    f"{bx[0]:.3f}, {bx[1]:.3f} → {bx[2]:.3f}, {bx[3]:.3f}",
+            })
+        area_diag = None
+        if poligono is not None:
+            try:
+                area_diag = poligono.buffer(0.02)
+            except Exception:
+                area_diag = None
+        for nombre_r, gdf_r in rios_archivo:
+            tb = gdf_r.total_bounds
+            dentro = "-"
+            if area_diag is not None:
+                try:
+                    dentro = int(len(gdf_r.sindex.query(area_diag, predicate="intersects")))
+                except Exception:
+                    pass
+            filas.append({
+                "Elemento": "Río (archivo por código)",
+                "Archivo": nombre_corto(nombre_r),
+                "Polígonos / tramos": len(gdf_r),
+                "Tramos dentro de la cuenca": dentro,
+                "Extensión (lon/lat mín → máx)":
+                    f"{tb[0]:.3f}, {tb[1]:.3f} → {tb[2]:.3f}, {tb[3]:.3f}",
+            })
+        if rios_archivo == [] :
+            filas.append({
+                "Elemento": "Río (archivo por código)",
+                "Archivo": "no encontrado",
+                "Polígonos / tramos": 0,
+                "Tramos dentro de la cuenca": "-",
+                "Extensión (lon/lat mín → máx)": "-",
+            })
+        for nombre_r, gdf_r in capas_rio_sel:
+            tb = gdf_r.total_bounds
+            filas.append({
+                "Elemento": "Río mostrado en el mapa",
+                "Archivo": nombre_corto(nombre_r),
+                "Polígonos / tramos": len(gdf_r),
+                "Tramos dentro de la cuenca": "-",
+                "Extensión (lon/lat mín → máx)":
+                    f"{tb[0]:.3f}, {tb[1]:.3f} → {tb[2]:.3f}, {tb[3]:.3f}",
+            })
+        st.dataframe(pd.DataFrame(filas).astype(str), width="stretch", hide_index=True)
+        st.caption(
+            "Si el río mostrado no cubre toda la cuenca, compara las extensiones: "
+            "indican si el archivo del río realmente llega hasta donde llega la cuenca."
+        )
 
     errores = errores_sub + errores_rio
     if errores:
