@@ -204,19 +204,25 @@ def listar_capas_gpkg(ruta, modificacion):
     ]
 
 
-@st.cache_resource(show_spinner=False, max_entries=12)
-def leer_archivo(ruta, capa, modificacion):
+def leer_archivo(ruta, capa, tipo, col_codigo=None):
+    """Lee un archivo sin duplicarlo en memoria. Ríos y subcuencas solo
+    necesitan la geometría (y, si hace falta, la columna del código)."""
 
-    if capa is None:
-        return gpd.read_file(ruta, engine="pyogrio")
+    kwargs = {"engine": "pyogrio"}
 
-    return gpd.read_file(ruta, layer=capa, engine="pyogrio")
+    if capa is not None:
+        kwargs["layer"] = capa
+
+    if tipo in ("rios", "rios_subcuencas", "subcuencas"):
+        kwargs["columns"] = [col_codigo] if col_codigo else []
+
+    return gpd.read_file(ruta, **kwargs)
 
 
-@st.cache_resource(show_spinner=False, max_entries=12)
+@st.cache_resource(show_spinner=False, max_entries=8, ttl=3600)
 def preparar_archivo(ruta, capa, modificacion, tipo, col_codigo=None, clave=None):
 
-    gdf = leer_archivo(ruta, capa, modificacion)
+    gdf = leer_archivo(ruta, capa, tipo, col_codigo)
 
     if gdf.empty:
         return None
@@ -247,9 +253,9 @@ def preparar_archivo(ruta, capa, modificacion, tipo, col_codigo=None, clave=None
 
     tolerancias = {
         "puntos": 0,
-        "rios": 0.0002,
-        "rios_subcuencas": 0.0001,
-        "subcuencas": 0.0004,
+        "rios": 0.0003,
+        "rios_subcuencas": 0.0002,
+        "subcuencas": 0.0006,
         "sudamerica": 0.001,
     }
 
@@ -263,6 +269,14 @@ def preparar_archivo(ruta, capa, modificacion, tipo, col_codigo=None, clave=None
                 tolerance=tolerancia,
                 preserve_topology=True
             )
+        except Exception:
+            pass
+
+    # Menos decimales en las coordenadas: archivos y mapas mucho más livianos.
+    if tipo in ("rios", "rios_subcuencas", "subcuencas"):
+        try:
+            gdf.geometry = gdf.geometry.set_precision(0.00001)
+            gdf = gdf[~gdf.geometry.is_empty]
         except Exception:
             pass
 
@@ -608,13 +622,18 @@ def claves_en_atributos(ruta, capa, validas):
 
     try:
         if capa is None:
+            info = pyogrio.read_info(ruta)
+        else:
+            info = pyogrio.read_info(ruta, layer=capa)
+
+        if int(info.get("features", 0)) > 20000:
+            return None, set()
+
+        if capa is None:
             df = pyogrio.read_dataframe(ruta, read_geometry=False)
         else:
             df = pyogrio.read_dataframe(ruta, layer=capa, read_geometry=False)
     except Exception:
-        return None, set()
-
-    if len(df) > 300000:
         return None, set()
 
     mejor_col, mejor = None, set()
@@ -1531,15 +1550,17 @@ def mapa_cuenca_estacion(est, poligono, area_km2, capas_rio_sel, ver_satelite=Tr
     for nombre_rio, gdf_rio in capas_rio_sel:
         try:
             geojson_rio = gdf_rio[[gdf_rio.geometry.name]].to_json(drop_id=True)
-            # Contorno blanco para que el río resalte sobre el satélite.
-            folium.GeoJson(
-                geojson_rio,
-                style_function=lambda feature: {
-                    "color": "#FFFFFF",
-                    "weight": 6,
-                    "opacity": 0.9,
-                },
-            ).add_to(rios_group)
+            # Contorno blanco para que el río resalte; se omite en redes
+            # muy grandes para no duplicar el peso del mapa.
+            if len(geojson_rio) < 1_200_000:
+                folium.GeoJson(
+                    geojson_rio,
+                    style_function=lambda feature: {
+                        "color": "#FFFFFF",
+                        "weight": 6,
+                        "opacity": 0.9,
+                    },
+                ).add_to(rios_group)
             folium.GeoJson(
                 geojson_rio,
                 name=nombre_corto(nombre_rio),
