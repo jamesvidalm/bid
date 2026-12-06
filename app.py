@@ -1971,5 +1971,5 @@ if estacion_sel is not None:
 st.divider()
 st.caption(
     f"Visor Hidrológico BID | Inventario de {len(estaciones)} estaciones | "
-    "Áreas calculadas en proyección equivalente EPSG:6933"
+    ""
 )
