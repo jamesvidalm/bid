@@ -5,6 +5,7 @@ from io import BytesIO
 import colorsys
 import hashlib
 import re
+import time
 import unicodedata
 import warnings
 
@@ -24,6 +25,7 @@ from matplotlib.lines import Line2D
 from shapely.geometry import (
     Point, box, MultiLineString, GeometryCollection,
 )
+from shapely.ops import unary_union
 from folium.plugins import Fullscreen
 
 warnings.filterwarnings("ignore")
@@ -175,6 +177,7 @@ def firma(capas):
 # 3. LECTURA DE ARCHIVOS
 # ============================================================
 
+@st.cache_data(show_spinner=False, max_entries=16)
 def buscar_archivos(carpeta):
 
     if not carpeta.exists():
@@ -184,10 +187,21 @@ def buscar_archivos(carpeta):
         [
             p for p in carpeta.rglob("*")
             if p.is_file()
-            and p.suffix.lower() in (".shp", ".gpkg")
+            and p.suffix.lower() in (".shp", ".gpkg", ".geojson")
         ],
         key=lambda p: str(p).lower()
     )
+
+
+@st.cache_data(show_spinner=False, max_entries=500)
+def listar_capas_gpkg(ruta, modificacion):
+    """Capas con geometría de un GeoPackage (se lee una sola vez)."""
+
+    return [
+        (str(f[0]), str(f[1]).lower())
+        for f in pyogrio.list_layers(ruta)
+        if f[0] is not None
+    ]
 
 
 @st.cache_resource(show_spinner=False, max_entries=12)
@@ -200,12 +214,24 @@ def leer_archivo(ruta, capa, modificacion):
 
 
 @st.cache_resource(show_spinner=False, max_entries=12)
-def preparar_archivo(ruta, capa, modificacion, tipo):
+def preparar_archivo(ruta, capa, modificacion, tipo, col_codigo=None, clave=None):
 
     gdf = leer_archivo(ruta, capa, modificacion)
 
     if gdf.empty:
         return None
+
+    # Archivo con varias cuencas en una tabla: solo las filas de este código.
+    if col_codigo is not None:
+        mapa_claves = {
+            v: clave_de_codigo(v)
+            for v in gdf[col_codigo].dropna().astype(str).unique()
+        }
+        claves_fila = gdf[col_codigo].astype(str).map(mapa_claves)
+        gdf = gdf[claves_fila == clave]
+
+        if gdf.empty:
+            return None
 
     if gdf.crs is None:
         raise ValueError("El archivo no tiene CRS.")
@@ -537,48 +563,190 @@ def coincide_codigo(codigo, nombre_capa):
     return False
 
 
-def cargar_archivos_por_codigo(tipo, codigo, es_rio=False):
-    # Carga el archivo/capa asociado al código seleccionado, sin excluir países.
-    # Esto permite buscar y cargar también las cuencas y ríos de Bolivia.
+TOKEN_CODIGO = re.compile(r"([A-Z]+)[\s_\-\.]*0*(\d+)")
+
+
+def clave_de_codigo(texto):
+    """'BID_032', 'BID_32' y 'bid-032_RIO' -> 'BID32'. None si no hay código."""
+
+    m = TOKEN_CODIGO.search(normalizar(texto))
+
+    if not m:
+        return None
+
+    return f"{m.group(1)}{int(m.group(2))}"
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def claves_validas():
+    """Códigos de la tabla de estaciones (BID_032 -> 'BID32')."""
+
+    return tuple(sorted({
+        clave_de_codigo(e["codigo"])
+        for e in cargar_estaciones_tabla()
+        if clave_de_codigo(e["codigo"])
+    }))
+
+
+def claves_en_texto(texto, validas):
+    """Códigos de la tabla que aparecen en un texto (nombre de archivo,
+    carpeta o capa)."""
+
+    encontrados = []
+
+    for m in TOKEN_CODIGO.finditer(normalizar(texto)):
+        clave = f"{m.group(1)}{int(m.group(2))}"
+        if clave in validas and clave not in encontrados:
+            encontrados.append(clave)
+
+    return encontrados
+
+
+def claves_en_atributos(ruta, capa, validas):
+    """Si el nombre del archivo no trae código, busca el código dentro de la
+    tabla de atributos. Devuelve (columna, {claves})."""
+
+    try:
+        if capa is None:
+            df = pyogrio.read_dataframe(ruta, read_geometry=False)
+        else:
+            df = pyogrio.read_dataframe(ruta, layer=capa, read_geometry=False)
+    except Exception:
+        return None, set()
+
+    if len(df) > 300000:
+        return None, set()
+
+    mejor_col, mejor = None, set()
+
+    for col in df.columns:
+
+        if not (
+            pd.api.types.is_object_dtype(df[col])
+            or pd.api.types.is_string_dtype(df[col])
+        ):
+            continue
+
+        encontrados = set()
+
+        for v in df[col].dropna().astype(str).unique()[:5000]:
+            if len(v) <= 25:
+                clave = clave_de_codigo(v)
+                if clave in validas:
+                    encontrados.add(clave)
+
+        if len(encontrados) > len(mejor):
+            mejor_col, mejor = col, encontrados
+
+    return mejor_col, mejor
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def indice_por_codigo(tipo, validas):
+    """Recorre una carpeta (y sus subcarpetas) una sola vez y agrupa sus
+    archivos/capas por código de la tabla. El código puede venir en el nombre
+    del archivo, en el nombre de la carpeta, en el nombre de la capa o dentro
+    de la tabla de atributos."""
+
     carpeta = CARPETAS[tipo]
+    validas_set = set(validas)
+    indice = {}
+
+    for archivo in buscar_archivos(carpeta):
+
+        try:
+            mtime = archivo.stat().st_mtime
+            relativo = archivo.relative_to(carpeta)
+            nombre_base = relativo.with_suffix("").as_posix()
+
+            # Códigos presentes en carpetas y nombre del archivo.
+            claves_ruta = claves_en_texto(nombre_base.replace("/", " | "), validas_set)
+
+            if archivo.suffix.lower() == ".gpkg":
+                capas = [
+                    c for c, g in listar_capas_gpkg(str(archivo), mtime)
+                    if g != "none"
+                ]
+            else:
+                capas = [None]
+
+            for capa in capas:
+
+                nombre = nombre_base if capa is None else f"{nombre_base} - {capa}"
+
+                claves = (
+                    claves_en_texto(capa, validas_set) if capa else []
+                ) or claves_ruta
+
+                if claves:
+                    for clave in claves:
+                        indice.setdefault(clave, []).append(
+                            (str(archivo), capa, nombre, mtime, None)
+                        )
+                    continue
+
+                # Sin código en el nombre: se busca dentro de los atributos.
+                col, claves_attr = claves_en_atributos(str(archivo), capa, validas_set)
+
+                for clave in claves_attr:
+                    indice.setdefault(clave, []).append(
+                        (str(archivo), capa, nombre, mtime, col)
+                    )
+
+        except Exception:
+            continue
+
+    return indice
+
+
+def cargar_archivos_por_codigo(tipo, codigo, es_rio=False):
+    """Carga SOLO los archivos/capas cuyo código coincide con el de la tabla.
+    El código de la estación es la única llave: estación = subcuenca = río."""
+
     capas = []
     errores_locales = []
 
-    if not carpeta.exists() or not codigo or clave_codigo(codigo) == "SD":
+    clave = clave_de_codigo(codigo)
+
+    if clave is None:
         return capas, errores_locales
 
-    for archivo in buscar_archivos(carpeta):
+    for ruta, capa, nombre, mtime, col in indice_por_codigo(tipo, claves_validas()).get(clave, []):
+
         try:
-            nombre_base = archivo.relative_to(carpeta).with_suffix("").as_posix()
-            nombre_comp = base_nombre_rio(nombre_base) if es_rio else nombre_base
+            gdf = preparar_archivo(ruta, capa, mtime, tipo, col, clave)
 
-            if archivo.suffix.lower() == ".gpkg":
-                listado = pyogrio.list_layers(str(archivo))
-                candidatas = []
-                for fila in listado:
-                    nombre_capa = fila[0]
-                    tipo_geom = str(fila[1]).lower()
-                    if nombre_capa is None or tipo_geom == "none":
-                        continue
-                    ref_capa = base_nombre_rio(str(nombre_capa)) if es_rio else str(nombre_capa)
-                    if coincide_codigo(codigo, nombre_comp) or coincide_codigo(codigo, ref_capa):
-                        candidatas.append(str(nombre_capa))
-            else:
-                candidatas = [None] if coincide_codigo(codigo, nombre_comp) else []
+            if gdf is None:
+                continue
 
-            for capa in candidatas:
-                gdf = preparar_archivo(
-                    str(archivo), capa, archivo.stat().st_mtime, tipo
-                )
-                if gdf is None:
-                    continue
-                nombre = nombre_base if capa is None else f"{nombre_base} - {capa}"
-                capas.append((nombre, gdf))
+            capas.append((nombre, gdf))
 
         except Exception as exc:
-            errores_locales.append(f"{archivo.name}: {exc}")
+            errores_locales.append(f"{Path(ruta).name}: {exc}")
 
     return capas, errores_locales
+
+
+def poligono_de_codigo(capas):
+    """Une todos los polígonos de la(s) capa(s) del código en una sola cuenca."""
+
+    geoms = []
+    total = 0
+
+    for _, gdf in capas:
+        try:
+            geoms.append(unir_poligonos(gdf))
+            total += len(gdf)
+        except Exception:
+            continue
+
+    if not geoms:
+        return None, 0
+
+    if len(geoms) == 1:
+        return geoms[0], total
+
+    return unary_union(geoms), total
 
 
 def distancia_borde(geom, punto):
@@ -751,14 +919,12 @@ def unir_poligonos(gdf):
     (la cuenca completa cuando el archivo viene partido en varios)."""
 
     try:
-        geoms = gdf.geometry.buffer(0)
-    except Exception:
-        geoms = gdf.geometry
-
-    try:
-        return geoms.union_all()
+        return gdf.geometry.union_all()
     except AttributeError:
-        return geoms.unary_union
+        return gdf.geometry.unary_union
+    except Exception:
+        # Geometrías inválidas: se corrigen y se vuelve a intentar.
+        return gdf.geometry.buffer(0).union_all()
 
 
 def calcular_area_km2(poligono):
@@ -869,194 +1035,6 @@ def extension_general(capas):
 
     return xmin, ymin, xmax, ymax
 
-
-
-# ============================================================
-# 5c. RÍO POR UBICACIÓN (respaldo cuando el nombre no coincide)
-# ============================================================
-
-@st.cache_resource(show_spinner=False, max_entries=60)
-def _leer_rios_bbox(ruta, capa, modificacion, bbox_4326):
-    """Lee solo las líneas de un archivo que caen dentro del bbox (WGS84)."""
-
-    if capa is None:
-        info = pyogrio.read_info(ruta)
-    else:
-        info = pyogrio.read_info(ruta, layer=capa)
-
-    crs = info.get("crs")
-
-    if not crs:
-        return None
-
-    caja = gpd.GeoSeries([box(*bbox_4326)], crs="EPSG:4326").to_crs(crs)
-    bbox = tuple(float(v) for v in caja.total_bounds)
-
-    if capa is None:
-        gdf = gpd.read_file(ruta, bbox=bbox, engine="pyogrio")
-    else:
-        gdf = gpd.read_file(ruta, layer=capa, bbox=bbox, engine="pyogrio")
-
-    if gdf.empty:
-        return None
-
-    gdf = gdf[gdf.geometry.notna() & ~gdf.geometry.is_empty]
-
-    if gdf.empty:
-        return None
-
-    if gdf.crs is None:
-        gdf = gdf.set_crs(crs)
-
-    gdf = gdf.to_crs(epsg=4326)
-
-    try:
-        gdf.geometry = gdf.geometry.simplify(0.0001, preserve_topology=True)
-    except Exception:
-        pass
-
-    return gdf[[gdf.geometry.name]].reset_index(drop=True)
-
-
-
-def solo_lineas(geom):
-    """Deja únicamente las líneas de una geometría (descarta puntos sueltos
-    que aparecen al recortar)."""
-
-    if geom is None or geom.is_empty:
-        return GeometryCollection()
-
-    if geom.geom_type == "LineString":
-        return geom
-
-    if geom.geom_type == "MultiLineString":
-        return geom
-
-    if hasattr(geom, "geoms"):
-        lineas = []
-
-        for g in geom.geoms:
-            g2 = solo_lineas(g)
-
-            if g2.is_empty:
-                continue
-
-            if g2.geom_type == "LineString":
-                lineas.append(g2)
-            elif g2.geom_type == "MultiLineString":
-                lineas.extend(g2.geoms)
-
-        return MultiLineString(lineas) if lineas else GeometryCollection()
-
-    return GeometryCollection()
-
-
-def recortar_rios_a_cuenca(capas, poligono, margen=0.02):
-    """Conserva solo la parte de cada río que cae dentro de la cuenca
-    seleccionada. Los ríos que no tocan la cuenca se descartan."""
-
-    if poligono is None:
-        return capas
-
-    try:
-        area = poligono.buffer(margen)
-    except Exception:
-        return capas
-
-    resultado = []
-
-    for nombre, gdf in capas:
-
-        try:
-            posiciones = gdf.sindex.query(area, predicate="intersects")
-
-            if len(posiciones) == 0:
-                continue
-
-            sel = gdf.iloc[posiciones].copy()
-            sel.geometry = sel.geometry.intersection(area).apply(solo_lineas)
-            sel = sel[~sel.geometry.is_empty]
-
-            if sel.empty:
-                continue
-
-            resultado.append((nombre, sel.reset_index(drop=True)))
-
-        except Exception:
-            continue
-
-    return resultado
-
-
-def rios_por_ubicacion(poligono, est):
-    """Busca los ríos que pasan por la cuenca (o junto a la estación),
-    leyendo solo la zona necesaria de 'rios_subcuencas' y, si no hay,
-    de 'rios'. Devuelve (lista_de_capas, descripcion_del_metodo)."""
-
-    if poligono is not None:
-        xmin, ymin, xmax, ymax = poligono.bounds
-        area = poligono.buffer(0.002)
-    else:
-        m = 0.15
-        xmin, ymin = est["lon"] - m, est["lat"] - m
-        xmax, ymax = est["lon"] + m, est["lat"] + m
-        area = None
-
-    bbox = tuple(round(float(v), 5) for v in (xmin, ymin, xmax, ymax))
-
-    for tipo, etiqueta in (
-        ("rios_subcuencas", "Por ubicación (carpeta rios_subcuencas)"),
-        ("rios", "Por ubicación (carpeta rios, recortado a la cuenca)"),
-    ):
-        encontrados = []
-
-        for archivo in buscar_archivos(CARPETAS[tipo]):
-
-            try:
-                nombre_base = (
-                    archivo.relative_to(CARPETAS[tipo])
-                    .with_suffix("").as_posix()
-                )
-
-                if archivo.suffix.lower() == ".gpkg":
-                    capas_int = [
-                        str(f[0]) for f in pyogrio.list_layers(str(archivo))
-                        if f[0] is not None and str(f[1]).lower() != "none"
-                    ]
-                else:
-                    capas_int = [None]
-
-                for capa in capas_int:
-
-                    gdf = _leer_rios_bbox(
-                        str(archivo), capa, archivo.stat().st_mtime, bbox
-                    )
-
-                    if gdf is None:
-                        continue
-
-                    if area is not None:
-                        gdf = gdf[gdf.geometry.intersects(area)].copy()
-
-                        if gdf.empty:
-                            continue
-
-                        gdf.geometry = gdf.geometry.intersection(area).apply(solo_lineas)
-                        gdf = gdf[~gdf.geometry.is_empty]
-
-                    if gdf.empty:
-                        continue
-
-                    nombre = nombre_base if capa is None else f"{nombre_base} - {capa}"
-                    encontrados.append((nombre, gdf.reset_index(drop=True)))
-
-            except Exception:
-                continue
-
-        if encontrados:
-            return encontrados, etiqueta
-
-    return [], "Sin río encontrado"
 
 
 # ============================================================
@@ -1627,10 +1605,6 @@ st.markdown('<p class="main-title">Visor Hidrológico de Cuencas Andino-Amazóni
 st.markdown('<p class="subtle">Ecuador · Perú · Bolivia | Estaciones, subcuencas y red hidrográfica</p>', unsafe_allow_html=True)
 
 ver_satelite = st.sidebar.checkbox("Usar Google Satélite en mapa de detalle", value=True)
-recortar_rio = st.sidebar.checkbox(
-    "Recortar el río a la cuenca", value=True,
-    help="Desmárcalo para ver el río completo tal como está en el archivo.",
-)
 
 # Límites nacionales desde la carpeta sudamerica.
 with st.spinner("Leyendo límites nacionales y el inventario de estaciones..."):
@@ -1770,58 +1744,26 @@ elif estacion_sel is None:
 if estacion_sel is not None:
     est = estaciones_por_clave[estacion_sel]
 
-    with st.spinner(f"Buscando subcuenca y río asociados al código {est['codigo']}..."):
+    t0 = time.perf_counter()
+    with st.spinner(f"Buscando subcuenca y río del código {est['codigo']}..."):
         capas_subcuenca_sel, errores_sub = cargar_archivos_por_codigo(
             "subcuencas", est["codigo"], es_rio=False
         )
         capas_rio_sel, errores_rio = cargar_archivos_por_codigo(
             "rios_subcuencas", est["codigo"], es_rio=True
         )
+    t_carga = time.perf_counter() - t0
 
-    cuenca, metodo_cuenca, distancia = (
-        buscar_cuenca_estacion(est, capas_subcuenca_sel)
-        if capas_subcuenca_sel
-        else (None, "Sin cuenca asociada", None)
-    )
-    poligono = obtener_poligono(cuenca, capas_subcuenca_sel)
-
-    # Si la capa asociada por código viene partida en varios polígonos,
-    # se unen todos para mostrar la cuenca completa (no solo un pedazo).
-    n_poligonos = 1
-    if cuenca is not None and metodo_cuenca == "Por código de estación":
-        gdf_capa_cuenca = next(
-            (g for n, g in capas_subcuenca_sel if n == cuenca[0]), None
-        )
-        if gdf_capa_cuenca is not None and len(gdf_capa_cuenca) > 1:
-            try:
-                poligono = unir_poligonos(gdf_capa_cuenca)
-                n_poligonos = len(gdf_capa_cuenca)
-            except Exception:
-                pass
-
-    area_cuenca = calcular_area_km2(poligono) if poligono is not None else None
-
-    # Río: primero por código en el nombre del archivo, pero solo se acepta
-    # si realmente pasa por la cuenca. Si el archivo con ese código queda en
-    # otro lugar, se descarta y se busca por ubicación.
-    rios_archivo = list(capas_rio_sel)
+    # El código de la tabla es la llave: la misma estación, subcuenca y río
+    # comparten código. No se usan búsquedas por cercanía.
+    t1 = time.perf_counter()
+    metodo_cuenca = "Por código de la tabla"
+    metodo_rio = "Por código de la tabla"
     rio_descartado = False
-    metodo_rio = "Por código del archivo"
-
-    if capas_rio_sel and poligono is not None:
-        capas_recortadas = recortar_rios_a_cuenca(capas_rio_sel, poligono)
-        if not capas_recortadas:
-            rio_descartado = True
-            capas_rio_sel = []
-        elif recortar_rio:
-            capas_rio_sel = capas_recortadas
-            metodo_rio = "Por código del archivo, recortado a la cuenca"
-        else:
-            metodo_rio = "Por código del archivo, completo (sin recortar)"
-
-    if not capas_rio_sel:
-        with st.spinner("Buscando el río dentro de la cuenca..."):
-            capas_rio_sel, metodo_rio = rios_por_ubicacion(poligono, est)
+    cuenca = (capas_subcuenca_sel[0][0], None) if capas_subcuenca_sel else None
+    poligono, n_poligonos = poligono_de_codigo(capas_subcuenca_sel)
+    area_cuenca = calcular_area_km2(poligono) if poligono is not None else None
+    t_cuenca = time.perf_counter() - t1
 
     # Si no existe una capa específica de ríos, se informa claramente;
     # no se asigna un río de otra cuenca.
@@ -1882,7 +1824,7 @@ if estacion_sel is not None:
         else:
             st.warning(
                 f"No se encontró un río asociado al código {est['codigo']} "
-                "ni dentro de la cuenca (carpetas 'rios_subcuencas' y 'rios')."
+                "en la carpeta 'rios_subcuencas'. Revisa que el archivo o la capa lleve ese código."
             )
 
     with st.expander("Ver atributos de la capa de subcuenca"):
@@ -1907,61 +1849,52 @@ if estacion_sel is not None:
 
     with st.expander("Diagnóstico de cuenca y río"):
         filas = []
-        if poligono is not None:
-            bx = poligono.bounds
-            filas.append({
-                "Elemento": "Cuenca",
-                "Archivo": nombre_corto(cuenca[0]) if cuenca else "-",
-                "Polígonos / tramos": n_poligonos,
-                "Tramos dentro de la cuenca": "-",
-                "Extensión (lon/lat mín → máx)":
-                    f"{bx[0]:.3f}, {bx[1]:.3f} → {bx[2]:.3f}, {bx[3]:.3f}",
-            })
-        area_diag = None
-        if poligono is not None:
-            try:
-                area_diag = poligono.buffer(0.02)
-            except Exception:
-                area_diag = None
-        for nombre_r, gdf_r in rios_archivo:
-            tb = gdf_r.total_bounds
-            dentro = "-"
-            if area_diag is not None:
-                try:
-                    dentro = int(len(gdf_r.sindex.query(area_diag, predicate="intersects")))
-                except Exception:
-                    pass
-            filas.append({
-                "Elemento": "Río (archivo por código)",
-                "Archivo": nombre_corto(nombre_r),
-                "Polígonos / tramos": len(gdf_r),
-                "Tramos dentro de la cuenca": dentro,
-                "Extensión (lon/lat mín → máx)":
-                    f"{tb[0]:.3f}, {tb[1]:.3f} → {tb[2]:.3f}, {tb[3]:.3f}",
-            })
-        if rios_archivo == [] :
-            filas.append({
-                "Elemento": "Río (archivo por código)",
-                "Archivo": "no encontrado",
-                "Polígonos / tramos": 0,
-                "Tramos dentro de la cuenca": "-",
-                "Extensión (lon/lat mín → máx)": "-",
-            })
-        for nombre_r, gdf_r in capas_rio_sel:
-            tb = gdf_r.total_bounds
-            filas.append({
-                "Elemento": "Río mostrado en el mapa",
-                "Archivo": nombre_corto(nombre_r),
-                "Polígonos / tramos": len(gdf_r),
-                "Tramos dentro de la cuenca": "-",
-                "Extensión (lon/lat mín → máx)":
-                    f"{tb[0]:.3f}, {tb[1]:.3f} → {tb[2]:.3f}, {tb[3]:.3f}",
-            })
+        for rol, capas_diag in (
+            ("Subcuenca", capas_subcuenca_sel), ("Río", capas_rio_sel),
+        ):
+            if not capas_diag:
+                filas.append({
+                    "Elemento": rol, "Archivo / capa": "no encontrado",
+                    "Elementos": 0, "Extensión (lon/lat mín → máx)": "-",
+                })
+            for nombre_d, gdf_d in capas_diag:
+                tb = gdf_d.total_bounds
+                filas.append({
+                    "Elemento": rol,
+                    "Archivo / capa": nombre_d,
+                    "Elementos": len(gdf_d),
+                    "Extensión (lon/lat mín → máx)":
+                        f"{tb[0]:.3f}, {tb[1]:.3f} → {tb[2]:.3f}, {tb[3]:.3f}",
+                })
         st.dataframe(pd.DataFrame(filas).astype(str), width="stretch", hide_index=True)
+        for tipo_d in ("subcuencas", "rios_subcuencas"):
+            idx_d = indice_por_codigo(tipo_d, claves_validas())
+            archivos_d = buscar_archivos(CARPETAS[tipo_d])
+            st.caption(
+                f"Carpeta '{tipo_d}': {len(archivos_d)} archivos, "
+                f"{len(idx_d)} códigos de la tabla reconocidos."
+            )
         st.caption(
-            "Si el río mostrado no cubre toda la cuenca, compara las extensiones: "
-            "indican si el archivo del río realmente llega hasta donde llega la cuenca."
+            f"Código usado: {est['codigo']} | "
+            f"Tiempos: lectura {t_carga:.1f} s · cuenca y área {t_cuenca:.1f} s"
         )
+
+        # Aviso (no cambia nada): el río del código debería tocar la cuenca.
+        if poligono is not None and capas_rio_sel:
+            try:
+                area_aviso = poligono.buffer(0.05)
+                toca = any(
+                    len(g.sindex.query(area_aviso, predicate="intersects")) > 0
+                    for _, g in capas_rio_sel
+                )
+                if not toca:
+                    st.warning(
+                        "El archivo de río con este código no toca la cuenca con "
+                        "el mismo código. Revisa los datos de origen (nombre del "
+                        "archivo o ubicación)."
+                    )
+            except Exception:
+                pass
 
     errores = errores_sub + errores_rio
     if errores:
@@ -1971,5 +1904,5 @@ if estacion_sel is not None:
 st.divider()
 st.caption(
     f"Visor Hidrológico BID | Inventario de {len(estaciones)} estaciones | "
-    ""
+    "Áreas calculadas en proyección equivalente EPSG:6933"
 )
