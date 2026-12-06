@@ -9,7 +9,6 @@ import unicodedata
 import warnings
 
 import streamlit as st
-import streamlit.components.v1 as components
 import pandas as pd
 import geopandas as gpd
 import pyogrio
@@ -1447,7 +1446,7 @@ fila_total = pd.DataFrame([{
 resumen_paises = pd.concat([resumen_paises, fila_total], ignore_index=True)
 st.dataframe(
     resumen_paises,
-    use_container_width=True,
+    width="stretch",
     hide_index=True,
     column_config={
         "Estaciones": st.column_config.NumberColumn(format="%d"),
@@ -1471,7 +1470,12 @@ if paises_gdf is None or paises_gdf.empty:
     )
 else:
     mapa_general = mapa_general_satelital(paises_gdf, estaciones)
-    components.html(mapa_general.get_root().render(), height=650, scrolling=False)
+    st.html(
+        mapa_general.get_root().render(),
+        height=650,
+        scrolling=False,
+        unsafe_allow_javascript=True,
+    )
 
 with st.expander("Consultar inventario completo de estaciones"):
     tabla_estaciones = pd.DataFrame(estaciones)
@@ -1482,7 +1486,7 @@ with st.expander("Consultar inventario completo de estaciones"):
     })
     st.dataframe(
         tabla_estaciones[["Código", "Nombre de estación", "País", "Tipo", "Latitud", "Longitud"]],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -1575,7 +1579,12 @@ if estacion_sel is not None:
         mapa_detalle = mapa_cuenca_estacion(
             est, poligono, area_cuenca, capas_rio_sel, ver_satelite=ver_satelite
         )
-        components.html(mapa_detalle.get_root().render(), height=650, scrolling=False)
+        st.html(
+            mapa_detalle.get_root().render(),
+            height=650,
+            scrolling=False,
+            unsafe_allow_javascript=True,
+        )
 
     with ficha_col:
         st.markdown("#### Ficha de la estación")
@@ -1624,7 +1633,7 @@ if estacion_sel is not None:
                 if attrs.empty:
                     st.info("La capa no contiene atributos adicionales.")
                 else:
-                    st.dataframe(attrs, use_container_width=True, hide_index=True)
+                    st.dataframe(attrs, width="stretch", hide_index=True)
         else:
             st.info("No hay atributos porque no se encontró la geometría.")
 
