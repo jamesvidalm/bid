@@ -690,26 +690,85 @@ def cargar_archivos_por_codigo(tipo, codigo):
     return capas, errores_locales
 
 
-def poligono_de_codigo(capas):
-    """Une todos los polígonos de la(s) capa(s) del código en una sola cuenca."""
+def poligono_de_codigo(capas, estacion, tolerancia_m=5000):
+    """
+    Selecciona UNA cuenca del código solicitado y comprueba su relación
+    espacial con el punto de la estación.
 
-    geoms = []
-    total = 0
+    Regla:
+      1) El archivo/capa ya debe haber sido localizado por el código.
+      2) La geometría debe contener el punto de estación; o
+      3) Si el punto está en la salida, la distancia a la cuenca debe ser
+         <= tolerancia_m (por defecto 5 km).
 
-    for _, gdf in capas:
+    Se disuelven únicamente los polígonos de una misma capa/archivo.
+    Nunca se unen capas/archivos diferentes, porque podrían ser cuencas
+    distintas que comparten el código en una carpeta.
+    """
+    if not capas:
+        return None, 0, None, "No se encontró archivo/capa con el código", None
+
+    punto = Point(float(estacion["lon"]), float(estacion["lat"]))
+    punto_m = gpd.GeoSeries([punto], crs="EPSG:4326").to_crs(CRS_AREA).iloc[0]
+
+    candidatas = []
+
+    for nombre, gdf in capas:
         try:
-            geoms.append(unir_poligonos(gdf))
-            total += len(gdf)
+            if gdf is None or gdf.empty:
+                continue
+
+            # Disolver solo las geometrías que pertenecen a esta capa.
+            geom = unir_poligonos(gdf)
+            if geom is None or geom.is_empty:
+                continue
+
+            geom_m = gpd.GeoSeries([geom], crs="EPSG:4326").to_crs(CRS_AREA).iloc[0]
+            contiene = bool(geom_m.covers(punto_m))
+            distancia_m = 0.0 if contiene else float(geom_m.distance(punto_m))
+            area_m2 = float(geom_m.area)
+
+            candidatas.append({
+                "nombre": nombre,
+                "geom": geom,
+                "n": len(gdf),
+                "contiene": contiene,
+                "distancia_m": distancia_m,
+                "area_m2": area_m2,
+            })
         except Exception:
             continue
 
-    if not geoms:
-        return None, 0
+    if not candidatas:
+        return None, 0, None, "Las capas no contienen geometrías utilizables", None
 
-    if len(geoms) == 1:
-        return geoms[0], total
+    # Prioridad 1: punto dentro de la cuenca. Si hay varias superpuestas,
+    # escoger la de menor superficie (la asociación más específica).
+    dentro = [c for c in candidatas if c["contiene"]]
+    if dentro:
+        elegida = min(dentro, key=lambda c: c["area_m2"])
+        return (
+            elegida["geom"], elegida["n"], elegida["nombre"],
+            "Código coincidente + punto dentro de la cuenca", 0.0
+        )
 
-    return unary_union(geoms), total
+    # Prioridad 2: punto cercano al borde/salida de la cuenca.
+    cercanas = [c for c in candidatas if c["distancia_m"] <= tolerancia_m]
+    if cercanas:
+        elegida = min(cercanas, key=lambda c: (c["distancia_m"], c["area_m2"]))
+        return (
+            elegida["geom"], elegida["n"], elegida["nombre"],
+            "Código coincidente + estación cercana al límite/salida",
+            elegida["distancia_m"]
+        )
+
+    # No se muestra una cuenca no relacionada espacialmente con la estación.
+    mejor = min(candidatas, key=lambda c: c["distancia_m"])
+    return (
+        None, 0, mejor["nombre"],
+        "RECHAZADA: el punto no pertenece ni está cerca de la cuenca",
+        mejor["distancia_m"]
+    )
 
 
 def distancia_borde(geom, punto):
@@ -1504,8 +1563,8 @@ with st.expander("Consultar inventario completo de estaciones"):
 st.divider()
 st.markdown("### 2. Selección del país y estación de salida")
 st.caption(
-    "Primero selecciona el país y después la estación. El visor buscará y cargará únicamente el shape de la cuenca correspondiente al código elegido. "
-    "No carga ríos ni las demás cuencas."
+    "Primero selecciona el país y después la estación. El visor busca el shape por código y valida que la geometría corresponda espacialmente al punto de la estación. "
+    "Solo muestra una cuenca si el punto está dentro o a menos de 5 km de su límite. No carga ríos."
 )
 col_pais, col_est = st.columns([1, 2])
 
@@ -1565,9 +1624,15 @@ if estacion_sel is not None:
     t_carga = time.perf_counter() - t0
 
     t1 = time.perf_counter()
-    metodo_cuenca = "Por código de la tabla"
-    cuenca = (capas_subcuenca_sel[0][0], None) if capas_subcuenca_sel else None
-    poligono, n_poligonos = poligono_de_codigo(capas_subcuenca_sel)
+    (
+        poligono,
+        n_poligonos,
+        nombre_capa_match,
+        metodo_cuenca,
+        distancia_match_m,
+    ) = poligono_de_codigo(capas_subcuenca_sel, est)
+
+    cuenca = (nombre_capa_match, None) if poligono is not None else None
     area_cuenca = calcular_area_km2(poligono) if poligono is not None else None
     t_cuenca = time.perf_counter() - t1
 
@@ -1604,8 +1669,10 @@ if estacion_sel is not None:
         st.write(f"**Longitud:** {est['lon']:.6f}")
 
         if cuenca is not None and poligono is not None:
-            st.success(f"Subcuenca encontrada: {nombre_corto(cuenca[0])}")
-            st.caption(f"Método de asociación: {metodo_cuenca}")
+            st.success(f"Cuenca asociada y validada: {nombre_corto(cuenca[0])}")
+            st.caption(f"Validación: {metodo_cuenca}")
+            if distancia_match_m is not None:
+                st.caption(f"Distancia estación–cuenca: {distancia_match_m:,.0f} m")
             if n_poligonos > 1:
                 st.caption(
                     f"Se unieron {n_poligonos} polígonos de la capa para mostrar la cuenca completa."
@@ -1614,10 +1681,18 @@ if estacion_sel is not None:
                 st.metric("Superficie delimitada", f"{area_cuenca:,.2f} km²")
         else:
             st.warning(
-                f"No se encontró una capa de subcuenca para el código {est['codigo']} "
-                "en la carpeta 'subcuencas'. Revisa que el nombre del archivo o "
-                "de la capa GPKG incluya ese código."
+                f"No se pudo validar una cuenca para {est['codigo']}. "
+                "Aunque se haya localizado un archivo por código, su geometría "
+                "no contiene el punto de la estación ni está a menos de 5 km. "
+                "Se omite esa geometría para evitar mostrar una cuenca incorrecta."
             )
+            if nombre_capa_match:
+                st.caption(f"Candidato rechazado: {nombre_capa_match}")
+            if distancia_match_m is not None:
+                st.caption(
+                    f"Distancia desde el punto de estación al candidato más cercano: "
+                    f"{distancia_match_m:,.0f} m"
+                )
 
     with st.expander("Ver atributos de la capa de subcuenca"):
         if cuenca is not None:
