@@ -7,4 +7,3 @@ shapely
 pyproj
 folium
 matplotlib
-pyarrow<25
