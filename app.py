@@ -83,6 +83,14 @@ CANDIDATOS_CODIGO = [
     "CODEST", "IDESTACION", "ID", "IDE", "CODIGOEST",
 ]
 
+CANDIDATOS_CODIGO_FUERTE = [
+    "CODIGO", "COD", "CODE", "CODESTACION", "CODIGOESTACION",
+    "CODEST", "IDESTACION", "CODIGOEST", "CODESTATION",
+    "STATIONCODE", "STATIONID", "CODIGO_CUENCA", "COD_CUENCA",
+    "CODIGO_SUBCUENCA", "COD_SUBCUENCA", "COD_ESTACION",
+    "COD_EST", "ID_ESTACION",
+]
+
 CRS_AREA = "EPSG:6933"
 
 # Distancia (grados) estación-borde para considerar que la estación
@@ -609,65 +617,141 @@ def claves_en_texto(texto, validas):
     return encontrados
 
 
+def _capas_vectoriales(ruta):
+    """Devuelve las capas poligonales de un archivo, sin cargar geometrías."""
+    extension = Path(ruta).suffix.lower()
+    if extension == ".gpkg":
+        listado = pyogrio.list_layers(str(ruta))
+        resultado = []
+        for fila in listado:
+            nombre = str(fila[0]) if fila[0] is not None else None
+            tipo = str(fila[1]).lower() if fila[1] is not None else "none"
+            if nombre is None or tipo == "none":
+                continue
+            # El dashboard asocia polígonos de cuenca; descarta puntos y líneas.
+            if "polygon" in tipo or "surface" in tipo:
+                resultado.append(nombre)
+        return resultado
+    try:
+        info = pyogrio.read_info(str(ruta))
+        tipo = str(info.get("geometry_type", "")).lower()
+        return [None] if ("polygon" in tipo or "surface" in tipo) else []
+    except Exception:
+        return []
+
+
+def _columna_codigo_fuerte(ruta, capa):
+    """Detecta un campo de código explícito consultando solo el esquema."""
+    try:
+        info = pyogrio.read_info(str(ruta), layer=capa)
+        campos = list(info.get("fields", []))
+        mapa = {normalizar_columna(c): c for c in campos}
+        for candidato in CANDIDATOS_CODIGO_FUERTE:
+            if candidato in mapa:
+                return mapa[candidato]
+    except Exception:
+        pass
+    return None
+
+
+def _atributo_contiene_codigo(ruta, capa, columna, clave):
+    """Comprueba la coincidencia del código leyendo solo la columna, sin geometría."""
+    if columna is None:
+        return False
+    try:
+        tabla = gpd.read_file(
+            str(ruta),
+            layer=capa,
+            columns=[columna],
+            ignore_geometry=True,
+            engine="pyogrio",
+        )
+        if columna not in tabla.columns:
+            return False
+        valores = tabla[columna].dropna().astype(str)
+        return bool(valores.map(clave_de_codigo).eq(clave).any())
+    except Exception:
+        return False
+
+
 @st.cache_data(show_spinner=False, max_entries=256)
 def candidatos_por_codigo(tipo, codigo):
-    """Localiza únicamente los archivos/capas del código solicitado.
+    """Busca la cuenca por código exacto en nombre de archivo/capa o atributos.
 
-    Solo inspecciona archivos cuyo nombre o carpeta contiene el código.
-    No abre otros GPKG, no recorre sus capas y no lee atributos ni geometrías
-    de otras cuencas.
+    No considera suficiente que el código aparezca en una carpeta padre:
+    eso podía incluir archivos de otras estaciones y terminar seleccionando
+    una cuenca vecina. La geometría solo se carga para candidatos exactos.
     """
     carpeta = CARPETAS[tipo]
     clave = clave_de_codigo(codigo)
     if clave is None or not carpeta.exists():
         return tuple()
 
-    validas = {clave}
     candidatos = []
-
     for archivo in buscar_archivos(carpeta):
         try:
             relativo = archivo.relative_to(carpeta).with_suffix("").as_posix()
-            claves_ruta = claves_en_texto(relativo.replace("/", " | "), validas)
-            ruta_coincide = clave in claves_ruta
-
-            # Regla principal de rendimiento: no inspeccionar GPKG que no
-            # pertenecen al código solicitado.
-            if not ruta_coincide:
+            # Coincidencia de archivo: el código debe estar en el nombre del
+            # archivo, no únicamente en una carpeta contenedora.
+            ruta_coincide = clave in claves_en_texto(archivo.stem, {clave})
+            mtime = archivo.stat().st_mtime
+            capas = _capas_vectoriales(str(archivo))
+            if not capas:
                 continue
 
-            mtime = archivo.stat().st_mtime
-            extension = archivo.suffix.lower()
+            capas_nombre = [
+                capa for capa in capas
+                if capa is not None and clave in claves_en_texto(capa, {clave})
+            ]
 
-            if extension == ".gpkg":
-                capas_meta = [
-                    (nombre, geom)
-                    for nombre, geom in listar_capas_gpkg(str(archivo), mtime)
-                    if geom != "none"
-                ]
+            # Si el archivo ya identifica el código y contiene una sola capa
+            # poligonal, esa capa es inequívoca. Filtra por atributo cuando
+            # existe coincidencia explícita; si no, el nombre del archivo manda.
+            if ruta_coincide and len(capas) == 1:
+                capa = capas[0]
+                col_codigo = _columna_codigo_fuerte(str(archivo), capa)
+                if col_codigo:
+                    if not _atributo_contiene_codigo(
+                        str(archivo), capa, col_codigo, clave
+                    ):
+                        # El nombre del archivo y el código interno se contradicen.
+                        # No se arriesga a dibujar una cuenca de otra estación.
+                        continue
+                    usar_col = col_codigo
+                else:
+                    usar_col = None
+                nombre = relativo if capa is None else f"{relativo} - {capa}"
+                candidatos.append((str(archivo), capa, nombre, mtime, usar_col))
+                continue
 
-                # El archivo/carpeta ya coincide con el código. Si hay capas
-                # internas con ese código, elegir solo esas; de lo contrario,
-                # usar las capas del GPKG específico de esa cuenca.
-                capas_codigo = [
-                    nombre for nombre, _ in capas_meta
-                    if clave in claves_en_texto(nombre, validas)
-                ]
-                capas_elegidas = capas_codigo or [n for n, _ in capas_meta]
-
-                for capa in capas_elegidas:
-                    nombre = relativo if len(capas_elegidas) == 1 else f"{relativo} - {capa}"
+            # Capa cuyo nombre contiene el código: selección directa.
+            if capas_nombre:
+                for capa in capas_nombre:
+                    nombre = relativo if capa is None else f"{relativo} - {capa}"
                     candidatos.append((str(archivo), capa, nombre, mtime, None))
+                continue
 
-            elif ruta_coincide:
-                candidatos.append((str(archivo), None, relativo, mtime, None))
+            # Último recurso: buscar el código en campos explícitos de los
+            # atributos. Solo se leen esas columnas, nunca las geometrías.
+            for capa in capas:
+                col_codigo = _columna_codigo_fuerte(str(archivo), capa)
+                if col_codigo and _atributo_contiene_codigo(
+                    str(archivo), capa, col_codigo, clave
+                ):
+                    nombre = relativo if capa is None else f"{relativo} - {capa}"
+                    candidatos.append((str(archivo), capa, nombre, mtime, col_codigo))
 
         except Exception:
-            # Un archivo dañado no debe impedir consultar las demás cuencas.
             continue
 
-    return tuple(candidatos)
-
+    unicos = []
+    vistos = set()
+    for item in candidatos:
+        llave = (item[0], item[1], item[4])
+        if llave not in vistos:
+            vistos.add(llave)
+            unicos.append(item)
+    return tuple(unicos)
 
 def cargar_archivos_por_codigo(tipo, codigo):
     """Carga únicamente la cuenca del código seleccionado."""
@@ -690,20 +774,13 @@ def cargar_archivos_por_codigo(tipo, codigo):
     return capas, errores_locales
 
 
-def poligono_de_codigo(capas, estacion, tolerancia_m=5000):
-    """
-    Selecciona UNA cuenca del código solicitado y comprueba su relación
-    espacial con el punto de la estación.
+def poligono_de_codigo(capas, estacion, tolerancia_m=5000, paises_gdf=None):
+    """Selecciona la geometría de la estación usando código + coherencia espacial.
 
-    Regla:
-      1) El archivo/capa ya debe haber sido localizado por el código.
-      2) La geometría debe contener el punto de estación; o
-      3) Si el punto está en la salida, la distancia a la cuenca debe ser
-         <= tolerancia_m (por defecto 5 km).
-
-    Se disuelven únicamente los polígonos de una misma capa/archivo.
-    Nunca se unen capas/archivos diferentes, porque podrían ser cuencas
-    distintas que comparten el código en una carpeta.
+    - Solo evalúa archivos/capas encontrados para el código exacto.
+    - Disuelve geometrías únicamente dentro de una misma capa ya filtrada.
+    - Descarta capas que no intersectan el país asignado a la estación.
+    - Prefiere contención del punto; si no existe, admite proximidad de hasta 5 km.
     """
     if not capas:
         return None, 0, None, "No se encontró archivo/capa con el código", None
@@ -711,16 +788,29 @@ def poligono_de_codigo(capas, estacion, tolerancia_m=5000):
     punto = Point(float(estacion["lon"]), float(estacion["lat"]))
     punto_m = gpd.GeoSeries([punto], crs="EPSG:4326").to_crs(CRS_AREA).iloc[0]
 
-    candidatas = []
+    # Geometría del país de la estación para impedir asociaciones cruzadas.
+    geometria_pais = None
+    if paises_gdf is not None and not paises_gdf.empty:
+        try:
+            filas_pais = paises_gdf[paises_gdf["pais"] == estacion["pais"]]
+            if not filas_pais.empty:
+                geometria_pais = filas_pais.geometry.union_all()
+        except Exception:
+            geometria_pais = None
 
+    candidatas = []
     for nombre, gdf in capas:
         try:
             if gdf is None or gdf.empty:
                 continue
 
-            # Disolver solo las geometrías que pertenecen a esta capa.
             geom = unir_poligonos(gdf)
             if geom is None or geom.is_empty:
+                continue
+
+            # Evita asignar a una estación peruana una cuenca de otro país.
+            # Se permite una cuenca transfronteriza si intersecta Perú.
+            if geometria_pais is not None and not geom.intersects(geometria_pais):
                 continue
 
             geom_m = gpd.GeoSeries([geom], crs="EPSG:4326").to_crs(CRS_AREA).iloc[0]
@@ -740,36 +830,25 @@ def poligono_de_codigo(capas, estacion, tolerancia_m=5000):
             continue
 
     if not candidatas:
-        return None, 0, None, "Las capas no contienen geometrías utilizables", None
+        return None, 0, None, "No hay una geometría compatible con el país de la estación", None
 
-    # Prioridad 1: punto dentro de la cuenca. Si hay varias superpuestas,
-    # escoger la de menor superficie (la asociación más específica).
+    # Si varias capas contienen el punto, prioriza la coincidencia más específica
+    # y, ante igualdad, la capa con menor área.
     dentro = [c for c in candidatas if c["contiene"]]
     if dentro:
-        elegida = min(dentro, key=lambda c: c["area_m2"])
-        return (
-            elegida["geom"], elegida["n"], elegida["nombre"],
-            "Código coincidente + punto dentro de la cuenca", 0.0
-        )
+        elegida = min(dentro, key=lambda c: (c["area_m2"], c["distancia_m"]))
+        return elegida["geom"], elegida["n"], elegida["nombre"], "Código exacto + estación dentro de la cuenca", 0.0
 
-    # Prioridad 2: punto cercano al borde/salida de la cuenca.
     cercanas = [c for c in candidatas if c["distancia_m"] <= tolerancia_m]
     if cercanas:
         elegida = min(cercanas, key=lambda c: (c["distancia_m"], c["area_m2"]))
         return (
             elegida["geom"], elegida["n"], elegida["nombre"],
-            "Código coincidente + estación cercana al límite/salida",
-            elegida["distancia_m"]
+            "Código exacto + estación próxima a la cuenca", elegida["distancia_m"]
         )
 
-    # No se muestra una cuenca no relacionada espacialmente con la estación.
     mejor = min(candidatas, key=lambda c: c["distancia_m"])
-    return (
-        None, 0, mejor["nombre"],
-        "RECHAZADA: el punto no pertenece ni está cerca de la cuenca",
-        mejor["distancia_m"]
-    )
-
+    return None, 0, mejor["nombre"], "RECHAZADA: la geometría no corresponde espacialmente a la estación", mejor["distancia_m"]
 
 def distancia_borde(geom, punto):
 
@@ -1651,7 +1730,7 @@ if estacion_sel is not None:
         nombre_capa_match,
         metodo_cuenca,
         distancia_match_m,
-    ) = poligono_de_codigo(capas_subcuenca_sel, est)
+    ) = poligono_de_codigo(capas_subcuenca_sel, est, paises_gdf=paises_gdf)
 
     cuenca = (nombre_capa_match, None) if poligono is not None else None
     area_cuenca = calcular_area_km2(poligono) if poligono is not None else None
