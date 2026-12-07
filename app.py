@@ -1521,11 +1521,7 @@ st.dataframe(
 
 st.markdown("### 1. Vista general de estaciones")
 st.caption(
-    "Mapa interactivo con fondo Google Satélite y límites nacionales. "
-    "Todas las estaciones del inventario se ven desde el inicio, "
-    "diferenciadas por país: Ecuador (naranja), Perú (azul) y Bolivia (verde). "
-    "Haz clic en un punto para consultar nombre, código y coordenadas; "
-    "puedes acercar y alejar el mapa."
+    ""
 )
 
 if paises_gdf is None or paises_gdf.empty:
