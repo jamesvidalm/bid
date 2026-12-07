@@ -1694,7 +1694,23 @@ if estacion_sel is not None:
             st.markdown(f"**{est['tipo']}**")
             st.divider()
 
-            if poligono is None:
+            st.markdown("#### Descripción de la cuenca")
+            if poligono is not None:
+                st.caption("Superficie de la cuenca delimitada")
+                if area_cuenca is not None:
+                    st.markdown(
+                        f"<div style='font-size:1.75rem;font-weight:850;"
+                        f"color:#12304a;line-height:1.2;'>"
+                        f"{area_cuenca:,.2f} <span style='font-size:0.95rem;"
+                        f"font-weight:650;color:#637b8e;'>km²</span></div>",
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.info("No fue posible calcular la superficie de esta cuenca.")
+                st.caption(
+                    "Área calculada a partir de la geometría de la cuenca mostrada en el mapa."
+                )
+            else:
                 st.warning(
                     "No se encontró una cuenca asociada válida para esta estación."
                 )
