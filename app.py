@@ -1563,8 +1563,7 @@ with st.expander("Consultar inventario completo de estaciones"):
 st.divider()
 st.markdown("### 2. Selección del país y estación de salida")
 st.caption(
-    "Primero selecciona el país y después la estación. El visor busca el shape por código y valida que la geometría corresponda espacialmente al punto de la estación. "
-    "Solo muestra una cuenca si el punto está dentro o a menos de 5 km de su límite. No carga ríos."
+    ""
 )
 col_pais, col_est = st.columns([1, 2])
 
