@@ -1350,9 +1350,7 @@ def mapa_general_satelital(paises_gdf, estaciones):
             f"<b>{est['nombre']}</b><hr style='margin:5px 0'>"
             f"<b>Código:</b> {est['codigo']}<br>"
             f"<b>País:</b> {est['pais']}<br>"
-            f"<b>Tipo:</b> {est['tipo']}<br>"
-            f"<b>Latitud:</b> {est['lat']:.6f}<br>"
-            f"<b>Longitud:</b> {est['lon']:.6f}</div>"
+            f"<b>Tipo:</b> {est['tipo']}</div>"
         )
         folium.CircleMarker(
             location=[est["lat"], est["lon"]],
@@ -1433,9 +1431,7 @@ def mapa_cuenca_estacion(est, poligono, area_km2, ver_satelite=True):
         tooltip=f"{est['codigo']} — {est['nombre']}",
         popup=folium.Popup(
             f"<b>{est['nombre']}</b><br>"
-            f"Código: {est['codigo']}<br>"
-            f"Latitud: {est['lat']:.6f}<br>"
-            f"Longitud: {est['lon']:.6f}",
+            f"Código: {est['codigo']}",
             max_width=300,
         ),
         icon=folium.Icon(color="red", icon="tint", prefix="fa"),
@@ -1459,25 +1455,82 @@ def mapa_cuenca_estacion(est, poligono, area_km2, ver_satelite=True):
 
 st.markdown("""
 <style>
-    .block-container {padding-top: 1.4rem; padding-bottom: 2rem; max-width: 1500px;}
-    [data-testid="stMetric"] {
-        background: #ffffff;
-        border: 1px solid #e5e7eb;
-        padding: 12px 15px;
-        border-radius: 10px;
+    .block-container {
+        padding-top: 1.25rem;
+        padding-bottom: 2.4rem;
+        max-width: 1540px;
     }
-    .main-title {font-size: 1.9rem; font-weight: 800; color: #12304a; margin-bottom: 0;}
-    .subtle {color: #607487; font-size: .92rem;}
+    [data-testid="stMetric"] {
+        background: linear-gradient(145deg, #ffffff 0%, #f7fafc 100%);
+        border: 1px solid #e2eaf0;
+        border-radius: 14px;
+        padding: 15px 17px;
+        box-shadow: 0 3px 12px rgba(20, 48, 70, 0.045);
+    }
+    [data-testid="stMetricLabel"] {
+        color: #587084;
+        font-weight: 650;
+    }
+    [data-testid="stMetricValue"] {
+        color: #12304a;
+        font-weight: 800;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        border-color: #e2eaf0;
+        border-radius: 15px;
+    }
+    .hero {
+        text-align: center;
+        padding: 25px 22px 23px 22px;
+        margin: 0 0 20px 0;
+        border: 1px solid #e4edf3;
+        border-radius: 18px;
+        background: linear-gradient(120deg, #f4f9fc 0%, #ffffff 55%, #f1f7fa 100%);
+        box-shadow: 0 5px 20px rgba(18, 48, 74, 0.055);
+    }
+    .hero-title {
+        color: #12304a;
+        font-size: clamp(1.45rem, 2.4vw, 2.05rem);
+        font-weight: 850;
+        line-height: 1.25;
+        letter-spacing: -0.45px;
+    }
+    .hero-subtitle {
+        color: #637b8e;
+        font-size: 0.98rem;
+        margin-top: 10px;
+    }
+    .section-heading {
+        color: #173b56;
+        font-size: 1.18rem;
+        font-weight: 800;
+        padding: 2px 0 8px 0;
+        border-bottom: 2px solid #e8eff4;
+        margin-bottom: 12px;
+    }
+    .station-name {
+        color: #173b56;
+        font-size: 1.12rem;
+        font-weight: 800;
+        margin-bottom: 2px;
+    }
+    .station-meta {
+        color: #6a8192;
+        font-size: 0.88rem;
+    }
+    iframe {
+        border-radius: 13px;
+    }
 </style>
 """, unsafe_allow_html=True)
 
 st.markdown("""
-<div style="text-align:center; padding: 12px 8px 20px 8px;">
-    <div style="font-size:1.85rem; font-weight:800; color:#12304a; line-height:1.3;">
+<div class="hero">
+    <div class="hero-title">
         Modelamiento Hidrológico de las Cuencas<br>
         Andino-Amazónicas de Ecuador, Perú y Bolivia
     </div>
-    <div style="font-size:0.95rem; color:#607487; margin-top:8px;">
+    <div class="hero-subtitle">
         Visor interactivo de estaciones hidrológicas y delimitación de cuencas
     </div>
 </div>
@@ -1498,14 +1551,14 @@ conteo = {pais: sum(e["pais"] == pais for e in estaciones) for pais in PAISES_LI
 # Conteo directo de estaciones por país: sin tabla ni inventario desplegable.
 total_estaciones = len(estaciones)
 
-st.markdown("### Estaciones consideradas")
+st.markdown("<div class=\"section-heading\">Estaciones consideradas</div>", unsafe_allow_html=True)
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Total de estaciones", f"{total_estaciones:,}")
 c2.metric("Ecuador", f"{conteo['Ecuador']:,} estaciones")
 c3.metric("Perú", f"{conteo['Perú']:,} estaciones")
 c4.metric("Bolivia", f"{conteo['Bolivia']:,} estaciones")
 
-st.markdown("### 1. Vista general de estaciones")
+st.markdown("<div class=\"section-heading\">1. Vista general de estaciones</div>", unsafe_allow_html=True)
 st.caption(
     ""
 )
@@ -1530,7 +1583,7 @@ else:
     )
 
 st.divider()
-st.markdown("### 2. Selección del país y estación de salida")
+st.markdown("<div class=\"section-heading\">2. Selección del país y estación de salida</div>", unsafe_allow_html=True)
 st.caption(
     ""
 )
@@ -1605,66 +1658,47 @@ if estacion_sel is not None:
     t_cuenca = time.perf_counter() - t1
 
     st.divider()
-    st.markdown(f"### 3. Resultado para {est['nombre']}")
-
-    k1, k2, k3 = st.columns(3)
-    k1.metric("País", pais_sel)
-    k2.metric("Código de estación", est["codigo"])
-    k3.metric(
-        "Área de cuenca",
-        f"{area_cuenca:,.2f} km²" if area_cuenca is not None else "No disponible",
+    st.markdown(
+        f"<div class='section-heading'>3. Cuenca seleccionada</div>",
+        unsafe_allow_html=True,
     )
 
-    mapa_col, ficha_col = st.columns([2.15, 1])
+    mapa_col, ficha_col = st.columns([2.25, 1], gap="large")
     with mapa_col:
-        st.markdown("#### Mapa de cuenca y punto de salida")
+        st.markdown(
+            f"<div class='station-name'>Cuenca de {est['nombre']}</div>"
+            f"<div class='station-meta'>{est['pais']} &nbsp;·&nbsp; Código {est['codigo']}</div>",
+            unsafe_allow_html=True,
+        )
         mapa_detalle = mapa_cuenca_estacion(
             est, poligono, area_cuenca, ver_satelite=ver_satelite
         )
         st.iframe(
             mapa_detalle.get_root().render(),
             width="stretch",
-            height=650,
+            height=680,
         )
 
     with ficha_col:
-        st.markdown("#### Ficha de la estación")
-        st.write(f"**País:** {est['pais']}")
-        st.write(f"**Nombre:** {est['nombre']}")
-        st.write(f"**Código:** `{est['codigo']}`")
-        st.write(f"**Tipo:** {est['tipo']}")
-        st.write(f"**Latitud:** {est['lat']:.6f}")
-        st.write(f"**Longitud:** {est['lon']:.6f}")
-
-        if cuenca is not None and poligono is not None:
-            st.success(f"Cuenca asociada y validada: {nombre_corto(cuenca[0])}")
-            st.caption(f"Validación: {metodo_cuenca}")
-            if distancia_match_m is not None:
-                st.caption(f"Distancia estación–cuenca: {distancia_match_m:,.0f} m")
-            if n_poligonos > 1:
-                st.caption(
-                    f"Se unieron {n_poligonos} polígonos de la capa para mostrar la cuenca completa."
-                )
-            if area_cuenca is not None:
-                st.metric("Superficie delimitada", f"{area_cuenca:,.2f} km²")
-        else:
-            st.warning(
-                f"No se pudo validar una cuenca para {est['codigo']}. "
-                "Aunque se haya localizado un archivo por código, su geometría "
-                "no contiene el punto de la estación ni está a menos de 5 km. "
-                "Se omite esa geometría para evitar mostrar una cuenca incorrecta."
+        with st.container(border=True):
+            st.markdown("#### Estación seleccionada")
+            st.markdown(
+                f"<div class='station-name'>{est['nombre']}</div>"
+                f"<div class='station-meta'>{est['pais']}</div>",
+                unsafe_allow_html=True,
             )
-            if nombre_capa_match:
-                st.caption(f"Candidato rechazado: {nombre_capa_match}")
-            if distancia_match_m is not None:
-                st.caption(
-                    f"Distancia desde el punto de estación al candidato más cercano: "
-                    f"{distancia_match_m:,.0f} m"
+            st.divider()
+            st.caption("Código de estación")
+            st.markdown(f"**{est['codigo']}**")
+            st.caption("Tipo de estación")
+            st.markdown(f"**{est['tipo']}**")
+            st.divider()
+
+            if poligono is None:
+                st.warning(
+                    "No se encontró una cuenca asociada válida para esta estación."
                 )
 
-    if errores_sub:
-        with st.expander(f"Advertencias de lectura ({len(errores_sub)})"):
-            st.code("\n".join(errores_sub[:40]))
 
 st.divider()
 st.caption(
