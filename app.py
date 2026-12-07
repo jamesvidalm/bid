@@ -1461,16 +1461,27 @@ st.markdown("""
 <style>
     .block-container {padding-top: 1.4rem; padding-bottom: 2rem; max-width: 1500px;}
     [data-testid="stMetric"] {
-        background: linear-gradient(135deg, #f7fbff 0%, #eef5fb 100%);
-        border: 1px solid #dce8f2; padding: 13px 16px; border-radius: 13px;
+        background: #ffffff;
+        border: 1px solid #e5e7eb;
+        padding: 12px 15px;
+        border-radius: 10px;
     }
     .main-title {font-size: 1.9rem; font-weight: 800; color: #12304a; margin-bottom: 0;}
     .subtle {color: #607487; font-size: .92rem;}
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown('<p class="main-title">Visor Hidrológico de Cuencas Andino-Amazónicas</p>', unsafe_allow_html=True)
-st.markdown('<p class="subtle">Ecuador · Perú · Bolivia | Estaciones y cuencas hidrográficas</p>', unsafe_allow_html=True)
+st.markdown("""
+<div style="text-align:center; padding: 12px 8px 20px 8px;">
+    <div style="font-size:1.85rem; font-weight:800; color:#12304a; line-height:1.3;">
+        Modelamiento Hidrológico de las Cuencas<br>
+        Andino-Amazónicas de Ecuador, Perú y Bolivia
+    </div>
+    <div style="font-size:0.95rem; color:#607487; margin-top:8px;">
+        Visor interactivo de estaciones hidrológicas y delimitación de cuencas
+    </div>
+</div>
+""", unsafe_allow_html=True)
 
 ver_satelite = st.sidebar.checkbox("Usar Google Satélite en mapa de detalle", value=True)
 
@@ -1484,40 +1495,15 @@ with st.spinner("Leyendo límites nacionales y el inventario de estaciones..."):
 estaciones_por_clave = {e["clave"]: e for e in estaciones}
 conteo = {pais: sum(e["pais"] == pais for e in estaciones) for pais in PAISES_LISTA}
 
-# Resumen tabular del inventario por país.
-st.markdown("### Resumen de estaciones por país")
+# Conteo directo de estaciones por país: sin tabla ni inventario desplegable.
 total_estaciones = len(estaciones)
-resumen_paises = pd.DataFrame([
-    {
-        "País": pais,
-        "Estaciones": conteo[pais],
-        "Porcentaje": (
-            f"{100 * conteo[pais] / total_estaciones:.1f}%"
-            if total_estaciones else "0.0%"
-        ),
-        "Color en el mapa": {
-            "Ecuador": "Naranja",
-            "Perú": "Azul",
-            "Bolivia": "Verde",
-        }[pais],
-    }
-    for pais in PAISES_LISTA
-])
-fila_total = pd.DataFrame([{
-    "País": "TOTAL",
-    "Estaciones": total_estaciones,
-    "Porcentaje": "100.0%" if total_estaciones else "0.0%",
-    "Color en el mapa": "—",
-}])
-resumen_paises = pd.concat([resumen_paises, fila_total], ignore_index=True)
-st.dataframe(
-    resumen_paises,
-    width="stretch",
-    hide_index=True,
-    column_config={
-        "Estaciones": st.column_config.NumberColumn(format="%d"),
-    },
-)
+
+st.markdown("### Estaciones consideradas")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Total de estaciones", f"{total_estaciones:,}")
+c2.metric("Ecuador", f"{conteo['Ecuador']:,} estaciones")
+c3.metric("Perú", f"{conteo['Perú']:,} estaciones")
+c4.metric("Bolivia", f"{conteo['Bolivia']:,} estaciones")
 
 st.markdown("### 1. Vista general de estaciones")
 st.caption(
@@ -1541,19 +1527,6 @@ else:
         html_mapa_general,
         width="stretch",
         height=650,
-    )
-
-with st.expander("Consultar inventario completo de estaciones"):
-    tabla_estaciones = pd.DataFrame(estaciones)
-    tabla_estaciones = tabla_estaciones.rename(columns={
-        "codigo": "Código", "nombre": "Nombre de estación",
-        "pais": "País", "tipo": "Tipo",
-        "lat": "Latitud", "lon": "Longitud",
-    })
-    st.dataframe(
-        tabla_estaciones[["Código", "Nombre de estación", "País", "Tipo", "Latitud", "Longitud"]],
-        width="stretch",
-        hide_index=True,
     )
 
 st.divider()
@@ -1689,61 +1662,11 @@ if estacion_sel is not None:
                     f"{distancia_match_m:,.0f} m"
                 )
 
-    with st.expander("Ver atributos de la capa de subcuenca"):
-        if cuenca is not None:
-            nombre_capa, indice = cuenca
-            gdf_capa = next(
-                (g for n, g in capas_subcuenca_sel if n == nombre_capa), None
-            )
-            if gdf_capa is not None:
-                if indice is not None and indice in gdf_capa.index:
-                    attrs = gdf_capa.loc[[indice]].drop(
-                        columns=[gdf_capa.geometry.name], errors="ignore"
-                    )
-                else:
-                    attrs = gdf_capa.drop(
-                        columns=[gdf_capa.geometry.name], errors="ignore"
-                    )
-                if attrs.empty:
-                    st.info("La capa no contiene atributos adicionales.")
-                else:
-                    st.dataframe(attrs, width="stretch", hide_index=True)
-        else:
-            st.info("No hay atributos porque no se encontró la geometría.")
-
-    with st.expander("Diagnóstico de cuenca"):
-        filas = []
-        if not capas_subcuenca_sel:
-            filas.append({
-                "Elemento": "Cuenca", "Archivo / capa": "no encontrado",
-                "Elementos": 0, "Extensión (lon/lat mín → máx)": "-",
-            })
-        for nombre_d, gdf_d in capas_subcuenca_sel:
-            tb = gdf_d.total_bounds
-            filas.append({
-                "Elemento": "Cuenca",
-                "Archivo / capa": nombre_d,
-                "Elementos": len(gdf_d),
-                "Extensión (lon/lat mín → máx)":
-                    f"{tb[0]:.3f}, {tb[1]:.3f} → {tb[2]:.3f}, {tb[3]:.3f}",
-            })
-        st.dataframe(pd.DataFrame(filas).astype(str), width="stretch", hide_index=True)
-        archivos_d = buscar_archivos(CARPETAS["subcuencas"])
-        st.caption(
-            f"Carpeta 'subcuencas': {len(archivos_d)} archivos disponibles. "
-            "Solo se abre el archivo/capa del código seleccionado."
-        )
-        st.caption(
-            f"Código usado: {est['codigo']} | "
-            f"Tiempos: lectura {t_carga:.1f} s · cuenca y área {t_cuenca:.1f} s"
-        )
-
     if errores_sub:
         with st.expander(f"Advertencias de lectura ({len(errores_sub)})"):
             st.code("\n".join(errores_sub[:40]))
 
 st.divider()
 st.caption(
-    f"Visor Hidrológico BID | Inventario de {len(estaciones)} estaciones | "
-    "Áreas calculadas en proyección equivalente EPSG:6933"
+    "Modelamiento Hidrológico de las Cuencas Andino-Amazónicas de Ecuador, Perú y Bolivia"
 )
